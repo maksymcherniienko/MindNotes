@@ -18,6 +18,9 @@ interface NoteDao {
     @Query("SELECT * FROM notes ORDER BY createdAt DESC")
     fun getAllNotes(): Flow<List<NoteEntity>>
 
+    @Query("SELECT * FROM notes WHERE id = :id LIMIT 1")
+    suspend fun getNoteById(id: Long): NoteEntity?
+
     @Delete
     suspend fun delete(note: NoteEntity): Int //повертає скільки було видалено рядків (має бути 1 або 0 якщо не існує), тому і інт тип
 

@@ -7,6 +7,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.example.mindnotes2.data.local.AppDatabase
 import com.example.mindnotes2.data.local.NoteDao
 import com.example.mindnotes2.data.local.NoteEntity
+import com.example.mindnotes2.data.local.NoteStatus
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -56,7 +57,6 @@ class NoteDaoTest {
 
     @Test
     fun deleteNote_removesNoteFromDatabase() = runBlocking {
-        // 1. Створюємо та додаємо нотатку
         val note = NoteEntity(
             title = "Нотатка для видалення",
             category = "Робота",
@@ -67,29 +67,22 @@ class NoteDaoTest {
             reasoning = "Тест видалення"
         )
         val generatedId = noteDao.insert(note)
-
-        // Отримуємо збережену нотатку з її згенерованим id
         val insertedNote = note.copy(id = generatedId)
 
-        // 2. Видаляємо її
         noteDao.delete(insertedNote)
 
-        // 3. Перевіряємо, що список тепер порожній
         val notes = noteDao.getAllNotes().first()
         Assert.assertEquals(0, notes.size)
     }
 
     @Test
     fun insertNote_withPriority_persistsCorrectly() = runBlocking {
-// 1. Отримуємо розпізнані дані від AI/бекенду за сирим текстом
         val response = callBackendApi("Терміново доробити реліз")
-
         Assert.assertEquals("HIGH", response.priority)
     }
 
     @Test
     fun updateNote_changesContentInDatabase() = runBlocking {
-        // 1. Створюємо та додаємо нотатку
         val note = NoteEntity(
             title = "Нотатка для редагування",
             category = "Особисте",
@@ -102,18 +95,67 @@ class NoteDaoTest {
         val generatedId = noteDao.insert(note)
         val insertedNote = note.copy(id = generatedId)
 
-        // 2. Оновлюємо вміст нотатки
         val updatedNote = insertedNote.copy(structuredContent = "Оновлений текст після редагування")
         val rowsUpdated = noteDao.update(updatedNote)
 
-        // 3. Перевіряємо, що оновлення пройшло успішно
         Assert.assertEquals(1, rowsUpdated)
 
-        // 4. Перевіряємо, що зміни збереглися в БД
         val notes = noteDao.getAllNotes().first()
         Assert.assertEquals(1, notes.size)
         Assert.assertEquals("Оновлений текст після редагування", notes[0].structuredContent)
-        Assert.assertEquals("Нотатка для редагування", notes[0].title) // заголовок не змінився
+        Assert.assertEquals("Нотатка для редагування", notes[0].title)
+    }
+
+    @Test
+    fun offlineQueue_fsmStateTransitions_persistsCorrectly() = runBlocking {
+        // 1. Стан "Очікує" (pending): користувач зберігає сирий запит локально без бекенду
+        val rawInput = "Завтра о 10:00 зустріч з клієнтом"
+        val draftRequest = NoteEntity(
+            rawText = rawInput,
+            status = NoteStatus.PENDING,
+            title = rawInput,
+            category = "Чернетка",
+            structuredContent = rawInput
+        )
+        val id = noteDao.insert(draftRequest)
+        val insertedDraft = draftRequest.copy(id = id)
+
+        var loaded = noteDao.getNoteById(id)
+        Assert.assertNotNull(loaded)
+        Assert.assertEquals(NoteStatus.PENDING, loaded!!.status)
+        Assert.assertEquals(rawInput, loaded.rawText)
+
+        // 2. Стан "Надсилається" (sending): розпочалась відправка запиту
+        val sendingState = insertedDraft.copy(status = NoteStatus.SENDING)
+        noteDao.update(sendingState)
+
+        loaded = noteDao.getNoteById(id)
+        Assert.assertEquals(NoteStatus.SENDING, loaded!!.status)
+
+        // 3. Стан "Помилка" (error): імітація збою мережі, дані не втрачено
+        val errorState = sendingState.copy(status = NoteStatus.ERROR)
+        noteDao.update(errorState)
+
+        loaded = noteDao.getNoteById(id)
+        Assert.assertEquals(NoteStatus.ERROR, loaded!!.status)
+        Assert.assertEquals(rawInput, loaded.rawText)
+
+        // 4. Стан "Готово" (completed): успішна повторна відправка та прив'язка результату
+        val completedState = errorState.copy(
+            status = NoteStatus.COMPLETED,
+            title = "Зустріч з клієнтом",
+            category = "Робота",
+            priority = "HIGH",
+            structuredContent = "Заплановано зустріч з клієнтом",
+            hasReminder = true,
+            reminderDatetime = "2026-10-15 10:00"
+        )
+        noteDao.update(completedState)
+
+        loaded = noteDao.getNoteById(id)
+        Assert.assertEquals(NoteStatus.COMPLETED, loaded!!.status)
+        Assert.assertEquals("Зустріч з клієнтом", loaded.title)
+        Assert.assertEquals("Робота", loaded.category)
+        Assert.assertTrue(loaded.hasReminder)
     }
 }
-

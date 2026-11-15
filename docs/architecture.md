@@ -2,18 +2,20 @@
 
 ## 1. Mobile компоненти (Android / Jetpack Compose)
 
-*   **UI Layer (`MainScreen`, `NotePreviewCard`, `NoteDetailScreen`):**
+*   **UI Layer (`MainScreen`, `NoteQueueCard`, `NoteDetailScreen`, `StatusBadge`):**
     *   Текстове поле вводу сирої нотатки з валідацією (мінімум 3 символи).
-    *   Реактивне відображення 4 станів інтерфейсу через `UiState`: `Idle`, `Loading`, `Success`, `Error`.
-    *   Картка результату: відображення заголовка, категорії, пріоритету (HIGH/MEDIUM/LOW), структурованого контенту, нагадування та пояснення AI.
-    *   Кнопка підтвердження та збереження структурованої нотатки («💾 Зберегти нотатку»).
-    *   Секція «Збережені нотатки»: реактивний список карток попереднього перегляду (`NotePreviewCard`) з обмеженням тексту до 2 рядків, відображенням дати/часу збереження та можливістю відкрити повний перегляд по натисканню.
-    *   `NoteDetailScreen`: екран повного перегляду нотатки з кнопкою видалення (`Icons.Default.Delete`), кнопкою редагування (`Icons.Default.Edit`) та можливістю зберегти відредагований текст через `NoteDao.update()`.
-    *   `SnackbarHost`: вивід підтверджень успішного збереження, оновлення та видалення даних.
+    *   Реактивне відображення станів інтерфейсу через `UiState`: `Idle`, `Loading`, `Success`, `Error`.
+    *   Дві опції взаємодії: швидкий аналіз онлайн або відкладене збереження чернетки в чергу (`saveDraftToQueue`).
+    *   Картка результату: відображення заголовка, категорії, пріоритету, структурованого контенту, нагадування та пояснення AI з кнопкою «Зберегти нотатку».
+    *   Секція «Історія та збережені нотатки»: реактивний список записів черги/історії (`NoteQueueCard`) з бейджами станів FSM (`Очікує`, `Надсилається`, `Готово`, `Помилка`), обмеженням preview до 2 рядків, датою збереження та контекстними діями.
+    *   Кнопка «Надіслати»/«Повторити» для відкладених запитів із захистом від стану гонитви (індикатор завантаження, `disabled` стан під час виконання).
+    *   `NoteDetailScreen`: екран повного перегляду нотатки з кнопкою видалення, кнопкою редагування (іконка олівця) та можливістю зберегти відредагований текст або повторити відправку відкладеного запиту.
+    *   `SnackbarHost`: вивід системних сповіщень виключно у випадках успішного опрацювання нотатки бекендом та при перевищенні часу очікування (`SocketTimeoutException`) без блокування інтерфейсу.
 *   **Local Persistence Layer (`data.local` / Room SQLite):**
-    *   `NoteEntity`: схема реляційної таблиці `notes` (первинний ключ `id`, `priority`, структуровані поля та часова мітка `createdAt`).
-    *   `NoteDao`: інтерфейс доступу до даних (`insert`, `getAllNotes(): Flow<List<NoteEntity>>`, `delete`, `update`).
-    *   `AppDatabase`: потокобезпечний Singleton екземпляр Room Database (v2, `fallbackToDestructiveMigration`).
+    *   `NoteEntity`: схема реляційної таблиці `notes` (первинний ключ `id`, `rawText`, `status`, `title`, `category`, `priority`, `formatType`, `structuredContent`, `hasReminder`, `reminderDatetime`, `reasoning`, `createdAt`).
+    *   `NoteStatus`: константи станів автомата («Очікує», «Надсилається», «Готово», «Помилка»).
+    *   `NoteDao`: інтерфейс доступу до даних (`insert`, `getAllNotes(): Flow<List<NoteEntity>>`, `getNoteById`, `delete`, `update`).
+    *   `AppDatabase`: потокобезпечний Singleton екземпляр Room Database (v3, `fallbackToDestructiveMigration`).
 *   **Network / Integration Layer (`callBackendApi`):**
     *   HTTP-клієнт (`HttpURLConnection`) у корутині `Dispatchers.IO` з таймаутами (connect: 5s, read: 15s).
     *   Серіалізація тіла запиту `{"text": "..."}` у JSON та парсинг відповіді в модель `NoteResponse`.
