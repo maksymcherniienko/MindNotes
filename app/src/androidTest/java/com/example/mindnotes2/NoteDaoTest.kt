@@ -86,5 +86,34 @@ class NoteDaoTest {
 
         Assert.assertEquals("HIGH", response.priority)
     }
+
+    @Test
+    fun updateNote_changesContentInDatabase() = runBlocking {
+        // 1. Створюємо та додаємо нотатку
+        val note = NoteEntity(
+            title = "Нотатка для редагування",
+            category = "Особисте",
+            formatType = "TEXT",
+            structuredContent = "Початковий текст",
+            hasReminder = false,
+            reminderDatetime = null,
+            reasoning = "Тест оновлення"
+        )
+        val generatedId = noteDao.insert(note)
+        val insertedNote = note.copy(id = generatedId)
+
+        // 2. Оновлюємо вміст нотатки
+        val updatedNote = insertedNote.copy(structuredContent = "Оновлений текст після редагування")
+        val rowsUpdated = noteDao.update(updatedNote)
+
+        // 3. Перевіряємо, що оновлення пройшло успішно
+        Assert.assertEquals(1, rowsUpdated)
+
+        // 4. Перевіряємо, що зміни збереглися в БД
+        val notes = noteDao.getAllNotes().first()
+        Assert.assertEquals(1, notes.size)
+        Assert.assertEquals("Оновлений текст після редагування", notes[0].structuredContent)
+        Assert.assertEquals("Нотатка для редагування", notes[0].title) // заголовок не змінився
+    }
 }
 

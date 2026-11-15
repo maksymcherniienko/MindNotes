@@ -2,16 +2,17 @@
 
 ## 1. Mobile компоненти (Android / Jetpack Compose)
 
-*   **UI Layer (`MainScreen`):**
+*   **UI Layer (`MainScreen`, `NotePreviewCard`, `NoteDetailScreen`):**
     *   Текстове поле вводу сирої нотатки з валідацією (мінімум 3 символи).
     *   Реактивне відображення 4 станів інтерфейсу через `UiState`: `Idle`, `Loading`, `Success`, `Error`.
     *   Картка результату: відображення заголовка, категорії, пріоритету (HIGH/MEDIUM/LOW), структурованого контенту, нагадування та пояснення AI.
     *   Кнопка підтвердження та збереження структурованої нотатки («💾 Зберегти нотатку»).
-    *   Секція «Збережені нотатки»: реактивний список записів, що спостерігається з БД через `collectAsState`, з можливістю видалення запису через кнопку-іконку смітника (`Icons.Default.Delete`).
-    *   `SnackbarHost`: вивід підтверджень успішного збереження та видалення даних.
+    *   Секція «Збережені нотатки»: реактивний список карток попереднього перегляду (`NotePreviewCard`) з обмеженням тексту до 2 рядків, відображенням дати/часу збереження та можливістю відкрити повний перегляд по натисканню.
+    *   `NoteDetailScreen`: екран повного перегляду нотатки з кнопкою видалення (`Icons.Default.Delete`), кнопкою редагування (`Icons.Default.Edit`) та можливістю зберегти відредагований текст через `NoteDao.update()`.
+    *   `SnackbarHost`: вивід підтверджень успішного збереження, оновлення та видалення даних.
 *   **Local Persistence Layer (`data.local` / Room SQLite):**
     *   `NoteEntity`: схема реляційної таблиці `notes` (первинний ключ `id`, `priority`, структуровані поля та часова мітка `createdAt`).
-    *   `NoteDao`: інтерфейс доступу до даних (`insert`, `getAllNotes(): Flow<List<NoteEntity>>`, `delete`).
+    *   `NoteDao`: інтерфейс доступу до даних (`insert`, `getAllNotes(): Flow<List<NoteEntity>>`, `delete`, `update`).
     *   `AppDatabase`: потокобезпечний Singleton екземпляр Room Database (v2, `fallbackToDestructiveMigration`).
 *   **Network / Integration Layer (`callBackendApi`):**
     *   HTTP-клієнт (`HttpURLConnection`) у корутині `Dispatchers.IO` з таймаутами (connect: 5s, read: 15s).

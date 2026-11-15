@@ -7,6 +7,7 @@ import androidx.room.Delete
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -18,5 +19,8 @@ interface NoteDao {
     fun getAllNotes(): Flow<List<NoteEntity>>
 
     @Delete
-    suspend fun delete(note: NoteEntity): Int
+    suspend fun delete(note: NoteEntity): Int //повертає скільки було видалено рядків (має бути 1 або 0 якщо не існує), тому і інт тип
+
+    @Update
+    suspend fun update(note: NoteEntity): Int //оновлює нотатку в БД, повертає кількість оновлених рядків
 }

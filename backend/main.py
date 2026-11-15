@@ -118,7 +118,7 @@ def analyze_note(request: NoteAnalyzeRequest):
     try:
         genai.configure(api_key=api_key)
         model = genai.GenerativeModel(
-            model_name="gemini-2.5-flash",
+            model_name="gemini-3.1-flash-lite",
             generation_config={"response_mime_type": "application/json", "temperature": 0.2}
         )
 
