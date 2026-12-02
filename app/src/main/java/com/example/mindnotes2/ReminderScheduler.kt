@@ -1,0 +1,246 @@
+package com.example.mindnotes2
+
+import android.Manifest
+import android.app.AlarmManager
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.RingtoneManager
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import com.example.mindnotes2.data.local.AppDatabase
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+
+/**
+ * Centralized helper for reminder notifications and exact alarms.
+ */
+object ReminderScheduler {
+
+    const val CHANNEL_ID = "mindnotes_reminders"
+    const val EXTRA_NOTE_ID = "extra_note_id"
+    const val EXTRA_TITLE = "extra_title"
+    const val EXTRA_CONTENT = "extra_content"
+    const val EXTRA_OPEN_NOTE_ID = "extra_open_note_id"
+
+    private val reminderFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+
+    /**
+     * Creates the high-importance notification channel used by all reminders.
+     * Safe to call multiple times; Android keeps the existing channel configuration.
+     */
+    fun createNotificationChannel(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+
+        val notificationManager =
+            context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "Нагадування MindNotes",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "Нагадування про нотатки та заплановані справи"
+            enableVibration(true)
+            val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            val audioAttributes = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+            setSound(soundUri, audioAttributes)
+        }
+
+        notificationManager.createNotificationChannel(channel)
+    }
+
+    /**
+     * Schedules a reminder alarm for the supplied note id.
+     * Invalid or past datetimes are ignored.
+     */
+    fun scheduleReminder(
+        context: Context,
+        noteId: Long,
+        title: String,
+        content: String,
+        reminderDatetime: String
+    ) {
+        val triggerAtMillis = try {
+            LocalDateTime.parse(reminderDatetime, reminderFormatter)
+                .atZone(ZoneId.systemDefault())
+                .toInstant()
+                .toEpochMilli()
+        } catch (_: Exception) {
+            return
+        }
+
+        if (triggerAtMillis <= System.currentTimeMillis()) return
+
+        val intent = Intent(context, ReminderReceiver::class.java).apply {
+            putExtra(EXTRA_NOTE_ID, noteId)
+            putExtra(EXTRA_TITLE, title)
+            putExtra(EXTRA_CONTENT, formatChecklistPreview(content))
+        }
+
+        val pendingIntent = PendingIntent.getBroadcast(
+            context,
+            noteId.toInt(),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val canScheduleExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+            alarmManager.canScheduleExactAlarms()
+
+        if (canScheduleExact) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    alarmManager.setExactAndAllowWhileIdle(
+                        AlarmManager.RTC_WAKEUP,
+                        triggerAtMillis,
+                        pendingIntent
+                    )
+                } else {
+                    alarmManager.setExact(
+                        AlarmManager.RTC_WAKEUP,
+                        triggerAtMillis,
+                        pendingIntent
+                    )
+                }
+                return
+            } catch (_: SecurityException) {
+                // Exact alarms may be restricted even when canScheduleExactAlarms()
+                // reports otherwise. Fall through to the inexact variant.
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            alarmManager.setAndAllowWhileIdle(
+                AlarmManager.RTC_WAKEUP,
+                triggerAtMillis,
+                pendingIntent
+            )
+        } else {
+            alarmManager.set(
+                AlarmManager.RTC_WAKEUP,
+                triggerAtMillis,
+                pendingIntent
+            )
+        }
+    }
+
+    /**
+     * Cancels the alarm associated with [noteId] (if any).
+     */
+    fun cancelReminder(context: Context, noteId: Long) {
+        val intent = Intent(context, ReminderReceiver::class.java)
+        val pendingIntent = PendingIntent.getBroadcast(
+            context,
+            noteId.toInt(),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        alarmManager.cancel(pendingIntent)
+        pendingIntent.cancel()
+    }
+}
+
+/**
+ * Receives a scheduled reminder and posts a high-priority notification.
+ */
+class ReminderReceiver : BroadcastReceiver() {
+
+    override fun onReceive(context: Context, intent: Intent) {
+        ReminderScheduler.createNotificationChannel(context)
+
+        val noteId = intent.getLongExtra(ReminderScheduler.EXTRA_NOTE_ID, 0L)
+        val title = intent.getStringExtra(ReminderScheduler.EXTRA_TITLE).orEmpty()
+        val content = formatChecklistPreview(
+            intent.getStringExtra(ReminderScheduler.EXTRA_CONTENT).orEmpty()
+        )
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+
+        val contentIntent = PendingIntent.getActivity(
+            context,
+            noteId.toInt(),
+            Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP
+                putExtra(ReminderScheduler.EXTRA_NOTE_ID, noteId)
+                putExtra(ReminderScheduler.EXTRA_OPEN_NOTE_ID, noteId)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val preview = content.ifBlank { title }.take(180)
+
+        val notification = NotificationCompat.Builder(context, ReminderScheduler.CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle(title.ifBlank { "Нагадування MindNotes" })
+            .setContentText(preview)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(content))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setAutoCancel(true)
+            .setContentIntent(contentIntent)
+            .build()
+
+        val notificationManager =
+            context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        notificationManager.notify(noteId.toInt(), notification)
+    }
+}
+
+/**
+ * Re-schedules all stored reminders after the device reboots.
+ */
+class BootReceiver : BroadcastReceiver() {
+
+    override fun onReceive(context: Context?, intent: Intent?) {
+        if (intent?.action != Intent.ACTION_BOOT_COMPLETED) return
+        val appContext = context?.applicationContext ?: return
+
+        val pendingResult = goAsync()
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                val notes = AppDatabase.getInstance(appContext).noteDao().getAllNotes().first()
+                notes.forEach { note ->
+                    val reminderDatetime = note.reminderDatetime
+                    if (note.hasReminder && !reminderDatetime.isNullOrBlank()) {
+                        ReminderScheduler.scheduleReminder(
+                            context = appContext,
+                            noteId = note.id,
+                            title = note.title,
+                            content = note.structuredContent.ifBlank { note.rawText },
+                            reminderDatetime = reminderDatetime
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+                // Nothing else to do after a failed reschedule attempt.
+            } finally {
+                pendingResult.finish()
+            }
+        }
+    }
+}
