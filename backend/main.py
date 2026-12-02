@@ -72,7 +72,13 @@ def local_analyze(text: str) -> NoteAnalyzeResponse:
 
     # Форматування списку
     lines = [item.strip() for item in re.split(r"[,;\n]", text) if item.strip()]
-    if len(lines) >= 2:
+    action_keywords = (
+        "задачі", "завдання", "плани", "треба", "потрібно",
+        "зробити", "купити", "написати", "здати", "підготувати"
+    )
+    has_action_intent = any(kw in lower for kw in action_keywords)
+    is_checklist_category = category in ("Покупки", "Плани", "Робота", "Навчання")
+    if len(lines) >= 2 or (has_action_intent and (len(lines) >= 2 or is_checklist_category or len(lines) == 1)):
         format_type = "CHECKLIST"
         structured_content = "\n".join(f"- [ ] {l.capitalize()}" for l in lines)
     else:
@@ -133,6 +139,11 @@ def analyze_note(request: NoteAnalyzeRequest):
 
         Оброби цей текст:
         "{clean_text}"
+
+        Правила форматування (format_type та structured_content):
+        - Використовуй format_type = "CHECKLIST" (кожен пункт з нового рядка у форматі `- [ ] <пункт>`) не лише для покупок, а й завжди, коли текст містить задачі, завдання, справи, плани, to-do, робочі/навчальні кроки або кілька дій, які можна виконати й відмітити.
+        - Використовуй format_type = "TEXT" лише для оповідних думок, ідей або поодиноких недієвих тверджень.
+        - Використовуй format_type = "BULLET_LIST" лише для довідкових списків без дій, які не потрібно відмічати як виконані.
 
         Поверни JSON строго у такій структурі:
         {{
