@@ -3,17 +3,32 @@ package com.example.mindnotes2
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.ShoppingCart
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -21,6 +36,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -65,11 +81,27 @@ sealed class UiState {
     data class Error(val message: String, val rawText: String = "") : UiState()
 }
 
+enum class AppTab {
+    CREATE_NOTE,
+    ALL_NOTES
+}
+
+fun categoryIcon(category: String): ImageVector = when (category) {
+    "Навчання" -> Icons.Default.Star
+    "Робота" -> Icons.Default.Home
+    "Покупки" -> Icons.Default.ShoppingCart
+    "Особисте" -> Icons.Default.Person
+    "Плани" -> Icons.Default.DateRange
+    "Здоров'я" -> Icons.Default.Favorite
+    else -> Icons.Default.Info
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         setContent {
-            MindNotes2Theme(darkTheme = false) {
+            MindNotes2Theme {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
@@ -94,6 +126,7 @@ fun MainScreen() {
 
     // Стан для детального перегляду нотатки (null = список, non-null = деталі)
     var selectedNote by remember { mutableStateOf<NoteEntity?>(null) }
+    var currentTab by remember { mutableStateOf(AppTab.CREATE_NOTE) }
 
     // ─── ДВОРІВНЕВИЙ ЗАХИСТ ВІД RACE CONDITION ──────────────────────────────────
     // Логічний рівень: потокобезпечний набір ID активних запитів, що виконуються зараз.
@@ -264,7 +297,25 @@ fun MainScreen() {
     }
 
     Scaffold(
-        snackbarHost = { SnackbarHost(snackbarHostState) }
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        bottomBar = {
+            if (selectedNote == null) {
+                NavigationBar {
+                    NavigationBarItem(
+                        selected = currentTab == AppTab.CREATE_NOTE,
+                        onClick = { currentTab = AppTab.CREATE_NOTE },
+                        icon = { Icon(Icons.Default.Add, contentDescription = "Create note") },
+                        label = { Text("Create note") }
+                    )
+                    NavigationBarItem(
+                        selected = currentTab == AppTab.ALL_NOTES,
+                        onClick = { currentTab = AppTab.ALL_NOTES },
+                        icon = { Icon(Icons.Default.List, contentDescription = "All notes") },
+                        label = { Text("All notes") }
+                    )
+                }
+            }
+        }
     ) { paddingValues ->
         if (selectedNote != null) {
             val currentNote = savedNotes.find { it.id == selectedNote!!.id } ?: selectedNote!!
@@ -275,6 +326,12 @@ fun MainScreen() {
                 onDelete = { deleteNote(it) },
                 onUpdate = { updateNote(it) },
                 onSend = { processQueueItem(it) },
+                modifier = Modifier.padding(paddingValues)
+            )
+        } else if (currentTab == AppTab.ALL_NOTES) {
+            AllNotesScreen(
+                notes = savedNotes,
+                onNoteClick = { selectedNote = it },
                 modifier = Modifier.padding(paddingValues)
             )
         } else {
@@ -368,7 +425,15 @@ fun MainScreen() {
                                     Text("⚡ Пріоритет: $priorityLabel", color = priorityColor, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                                     Spacer(modifier = Modifier.height(8.dp))
                                     Text("📝 Структурований текст:")
-                                    Text(state.data.structuredContent, fontWeight = FontWeight.Medium)
+                                    FormattedNoteContent(
+                                        content = state.data.structuredContent,
+                                        formatType = state.data.formatType,
+                                        onContentChange = { updated ->
+                                            uiState = state.copy(
+                                                data = state.data.copy(structuredContent = updated)
+                                            )
+                                        }
+                                    )
                                     if (state.data.hasReminder && state.data.reminderDatetime != null) {
                                         Spacer(modifier = Modifier.height(8.dp))
                                         Text("⏰ Нагадування: ${state.data.reminderDatetime}", color = Color(0xFFD32F2F))
@@ -420,34 +485,148 @@ fun MainScreen() {
                             }
                         }
                     }
-                    Spacer(modifier = Modifier.height(24.dp))
-                    HorizontalDivider()
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Text("📁 Історія та збережені нотатки (${savedNotes.size})", fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                    Spacer(modifier = Modifier.height(8.dp))
-                }
-
-                if (savedNotes.isEmpty()) {
-                    item {
-                        Text("Записів ще немає.", color = Color.Gray, fontSize = 14.sp)
-                    }
-                } else {
-                    items(savedNotes, key = { it.id }) { note ->
-                        val isItemSending = note.status == NoteStatus.SENDING || activeSendingIds.contains(note.id)
-                        NoteQueueCard(
-                            note = note,
-                            isSending = isItemSending,
-                            onClick = {
-                                if (note.status == NoteStatus.COMPLETED) {
-                                    selectedNote = note
-                                }
-                            },
-                            onSend = { processQueueItem(note) },
-                            onDelete = { deleteNote(note) }
-                        )
-                    }
                 }
             }
+        }
+    }
+}
+
+@Composable
+fun AllNotesScreen(
+    notes: List<NoteEntity>,
+    onNoteClick: (NoteEntity) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val baseCategories = listOf("Усі", "Навчання", "Робота", "Покупки", "Особисте", "Плани", "Здоров'я")
+    val hasUncategorized = remember(notes) { notes.any { it.category == "Без категорії" } }
+    val categories = remember(hasUncategorized) {
+        if (hasUncategorized) baseCategories + "Без категорії" else baseCategories
+    }
+    var selectedCategory by remember { mutableStateOf("Усі") }
+
+    val filteredNotes = remember(notes, selectedCategory) {
+        val list = if (selectedCategory == "Усі") notes else notes.filter { it.category == selectedCategory }
+        list.sortedByDescending { it.createdAt }
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp, vertical = 12.dp)
+    ) {
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            items(categories) { category ->
+                FilterChip(
+                    selected = selectedCategory == category,
+                    onClick = { selectedCategory = category },
+                    label = { Text(category) }
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        if (filteredNotes.isEmpty()) {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("Записів ще немає.", color = Color.Gray, fontSize = 14.sp)
+            }
+        } else {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(2),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                gridItems(filteredNotes, key = { it.id }) { note ->
+                    NoteGridCard(
+                        note = note,
+                        onClick = { onNoteClick(note) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun NoteGridCard(
+    note: NoteEntity,
+    onClick: () -> Unit
+) {
+    val dateFormat = remember { SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault()) }
+    val formattedDate = remember(note.createdAt) { dateFormat.format(Date(note.createdAt)) }
+    val bodyText = note.structuredContent
+        .ifBlank { note.rawText }
+        .replace("- [ ] ", "☐ ")
+        .replace("- [x] ", "☑ ")
+        .replace("- [X] ", "☑ ")
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .aspectRatio(4f / 3f)
+            .clickable(onClick = onClick),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = note.title.ifBlank { "Без заголовка" },
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Icon(
+                    imageVector = categoryIcon(note.category),
+                    contentDescription = note.category,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Text(
+                text = bodyText,
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+
+            Spacer(modifier = Modifier.weight(1f))
+
+            if (note.hasReminder && note.reminderDatetime != null) {
+                Text(
+                    text = "⏰ Нагадування: ${note.reminderDatetime}",
+                    color = Color(0xFFD32F2F),
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Text(
+                text = formattedDate,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
@@ -765,7 +944,13 @@ fun NoteDetailScreen(
                     Spacer(modifier = Modifier.height(12.dp))
                 }
                 if (note.structuredContent.isNotBlank()) {
-                    Text(note.structuredContent, fontSize = 16.sp)
+                    FormattedNoteContent(
+                        content = note.structuredContent,
+                        formatType = note.formatType,
+                        onContentChange = { updated ->
+                            onUpdate(note.copy(structuredContent = updated))
+                        }
+                    )
                 }
             }
         }
@@ -798,6 +983,62 @@ fun NoteDetailScreen(
                 } else {
                     Text(if (note.status == NoteStatus.ERROR) "Повторити відправку" else "Надіслати зараз")
                 }
+            }
+        }
+    }
+}
+
+@Composable
+fun FormattedNoteContent(
+    content: String,
+    formatType: String,
+    onContentChange: (String) -> Unit
+) {
+    val lines = remember(content) { content.split("\n") }
+    val isChecklist = remember(content, formatType) {
+        formatType == "CHECKLIST" || lines.any { it.startsWith("- [ ] ") || it.startsWith("- [x] ") || it.startsWith("- [X] ") }
+    }
+
+    if (!isChecklist) {
+        Text(content, fontSize = 16.sp)
+        return
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        lines.forEachIndexed { index, line ->
+            val isChecked = line.startsWith("- [x] ") || line.startsWith("- [X] ")
+            val isUncheckedCheckbox = line.startsWith("- [ ] ")
+            val isPlainListItem = formatType == "CHECKLIST" && (line.startsWith("- ") || line.startsWith("* ")) && !isChecked && !isUncheckedCheckbox
+
+            if (isChecked || isUncheckedCheckbox || isPlainListItem) {
+                val itemText = when {
+                    isChecked || isUncheckedCheckbox -> line.substring(6)
+                    else -> line.substring(2)
+                }
+                val toggleLine = {
+                    val updatedLines = lines.toMutableList()
+                    updatedLines[index] = if (isChecked) "- [ ] $itemText" else "- [x] $itemText"
+                    onContentChange(updatedLines.joinToString("\n"))
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { toggleLine() },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Checkbox(
+                        checked = isChecked,
+                        onCheckedChange = { toggleLine() }
+                    )
+                    Text(
+                        text = itemText,
+                        fontSize = 16.sp,
+                        textDecoration = if (isChecked) TextDecoration.LineThrough else TextDecoration.None,
+                        color = if (isChecked) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f) else MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            } else {
+                Text(line, fontSize = 16.sp)
             }
         }
     }

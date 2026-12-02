@@ -100,6 +100,15 @@ def health_check():
     return {"status": "ok", "service": "mindnotes-backend"}
 
 
+MODEL_CASCADE = (
+    "gemini-2.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash-lite",
+)
+MODEL_TIMEOUT_SECONDS = 3.5
+
+
 @app.post("/api/v1/notes/analyze", response_model=NoteAnalyzeResponse, status_code=status.HTTP_200_OK)
 def analyze_note(request: NoteAnalyzeRequest):
     """Основний ендпоінт для структурування нотатки через AI"""
@@ -115,16 +124,9 @@ def analyze_note(request: NoteAnalyzeRequest):
         # Fallback якщо ключ не налаштовано
         return local_analyze(clean_text)
 
-    try:
-        genai.configure(api_key=api_key)
-        model = genai.GenerativeModel(
-            model_name="gemini-3.1-flash-lite",
-            generation_config={"response_mime_type": "application/json", "temperature": 0.2}
-        )
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M (%A)")
 
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M (%A)")
-
-        prompt = f"""
+    prompt = f"""
         Ти — аналізатор нотаток.
         Поточний реальний час та дата на пристрої/сервері: {now_str}.
         Усі відносні дати ("завтра", "у п'ятницю", "післязавтра", "через 2 години") розраховуй виключно відносно цієї поточної дати!
@@ -145,12 +147,30 @@ def analyze_note(request: NoteAnalyzeRequest):
         }}
         """
 
-        response = model.generate_content(prompt)
-        data = json.loads(response.text)
-        return NoteAnalyzeResponse(**data)
-
+    last_error: Optional[Exception] = None
+    try:
+        genai.configure(api_key=api_key)
+        for model_name in MODEL_CASCADE:
+            try:
+                model = genai.GenerativeModel(
+                    model_name=model_name,
+                    generation_config={"response_mime_type": "application/json", "temperature": 0.2}
+                )
+                response = model.generate_content(
+                    prompt,
+                    request_options={"timeout": MODEL_TIMEOUT_SECONDS}
+                )
+                data = json.loads(response.text)
+                return NoteAnalyzeResponse(**data)
+            except Exception as e:
+                # Перехід до наступної моделі каскаду при 429, 500/503, 403/404, таймауті або збої відповіді
+                last_error = e
+                continue
     except Exception as e:
-        # Якщо збій AI або мережі — повертаємо результат локального рушія
-        fallback = local_analyze(clean_text)
-        fallback.reasoning += f" (Збій AI: {str(e)[:50]})"
-        return fallback
+        last_error = e
+
+    # Якщо збій усіх моделей каскаду або мережі — повертаємо результат локального рушія
+    fallback = local_analyze(clean_text)
+    if last_error is not None:
+        fallback.reasoning += f" (Збій AI: {str(last_error)[:50]})"
+    return fallback
