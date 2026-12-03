@@ -1,12 +1,14 @@
 import os
 import re
 import json
+import asyncio
 from datetime import datetime, timedelta
 from typing import Optional, List
 from fastapi import FastAPI, HTTPException, status
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
-import google.generativeai as genai
+from google import genai
+from google.genai import types
 
 load_dotenv()
 
@@ -116,7 +118,7 @@ MODEL_TIMEOUT_SECONDS = 3.5
 
 
 @app.post("/api/v1/notes/analyze", response_model=NoteAnalyzeResponse, status_code=status.HTTP_200_OK)
-def analyze_note(request: NoteAnalyzeRequest):
+async def analyze_note(request: NoteAnalyzeRequest):
     """Основний ендпоінт для структурування нотатки через AI"""
     clean_text = request.text.strip()
     if not clean_text:
@@ -160,16 +162,19 @@ def analyze_note(request: NoteAnalyzeRequest):
 
     last_error: Optional[Exception] = None
     try:
-        genai.configure(api_key=api_key)
+        client = genai.Client(api_key=api_key)
         for model_name in MODEL_CASCADE:
             try:
-                model = genai.GenerativeModel(
-                    model_name=model_name,
-                    generation_config={"response_mime_type": "application/json", "temperature": 0.2}
-                )
-                response = model.generate_content(
-                    prompt,
-                    request_options={"timeout": MODEL_TIMEOUT_SECONDS}
+                response = await asyncio.wait_for(
+                    client.aio.models.generate_content(
+                        model=model_name,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(
+                            response_mime_type="application/json",
+                            temperature=0.2,
+                        ),
+                    ),
+                    timeout=MODEL_TIMEOUT_SECONDS,
                 )
                 data = json.loads(response.text)
                 return NoteAnalyzeResponse(**data)
