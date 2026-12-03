@@ -53,11 +53,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
@@ -150,6 +154,54 @@ fun isReminderPast(reminderDatetime: String?): Boolean {
     } catch (_: Exception) {
         false
     }
+}
+
+private val checklistItemPrefixes = listOf("- [ ] ", "- [x] ", "- [X] ")
+
+/**
+ * Auto-continues checklist items when Enter is pressed in the note editor.
+ * Returns the (possibly adjusted) value with the cursor placed after the new prefix.
+ */
+fun continueChecklistOnEnter(
+    oldValue: TextFieldValue,
+    newValue: TextFieldValue
+): TextFieldValue {
+    val oldText = oldValue.text
+    val newText = newValue.text
+    if (newText.length != oldText.length + 1) return newValue
+
+    // Locate the single inserted character by comparing the two texts.
+    var insertIndex = 0
+    val minLength = minOf(oldText.length, newText.length)
+    while (insertIndex < minLength && oldText[insertIndex] == newText[insertIndex]) {
+        insertIndex++
+    }
+    if (insertIndex >= newText.length || newText[insertIndex] != '\n') return newValue
+    if (oldText != newText.removeRange(insertIndex, insertIndex + 1)) return newValue
+
+    val lineStart = if (insertIndex == 0) 0 else oldText.lastIndexOf('\n', insertIndex - 1) + 1
+    val line = oldText.substring(lineStart, insertIndex)
+    val leadingWhitespace = line.takeWhile { it == ' ' || it == '\t' }
+    val trimmedLine = line.substring(leadingWhitespace.length)
+    val prefix = checklistItemPrefixes.firstOrNull { trimmedLine.startsWith(it) } ?: return newValue
+    val itemText = trimmedLine.substring(prefix.length)
+
+    if (itemText.isBlank()) {
+        // Enter on an empty checkbox removes the prefix and exits the list.
+        val updatedText = newText.substring(0, lineStart) +
+            leadingWhitespace +
+            newText.substring(insertIndex)
+        val cursor = lineStart + leadingWhitespace.length
+        return TextFieldValue(text = updatedText, selection = TextRange(cursor))
+    }
+
+    // Continue the list with a fresh unchecked item and place the cursor after its prefix.
+    val insertedPrefix = "- [ ] "
+    val updatedText = newText.substring(0, insertIndex + 1) +
+        insertedPrefix +
+        newText.substring(insertIndex + 1)
+    val cursor = insertIndex + 1 + insertedPrefix.length
+    return TextFieldValue(text = updatedText, selection = TextRange(cursor))
 }
 
 @Composable
@@ -356,6 +408,8 @@ fun MainScreen(
 
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
+    val noteInputFocusRequester = remember { FocusRequester() }
+    var focusInputTrigger by remember { mutableIntStateOf(0) }
 
     // Системна кнопка/жест Back: деталі -> попередній екран, "All notes" -> "Create note".
     // На "Create note" без відкритої нотатки обробник вимкнено, тому застосунок згортається штатно.
@@ -477,6 +531,34 @@ fun MainScreen(
     }
 
     /**
+     * Збереження чернетки, відредагованої з прев'ю AI-аналізу (id == 0L).
+     */
+    fun saveDraftFromPreview(note: NoteEntity) {
+        scope.launch(Dispatchers.IO) {
+            val entity = note.copy(status = NoteStatus.COMPLETED)
+            val insertedId = database.noteDao().insert(entity)
+            val reminderDatetime = entity.reminderDatetime
+            if (entity.hasReminder && !reminderDatetime.isNullOrBlank()) {
+                ReminderScheduler.scheduleReminder(
+                    context = context,
+                    noteId = insertedId,
+                    title = entity.title,
+                    content = entity.structuredContent.ifBlank { entity.rawText },
+                    reminderDatetime = reminderDatetime
+                )
+            }
+            withContext(Dispatchers.Main) {
+                if (entity.hasReminder && !reminderDatetime.isNullOrBlank()) {
+                    requestReminderPermissionsIfNeeded()
+                }
+                inputText = ""
+                uiState = UiState.Idle
+                selectedNote = null
+            }
+        }
+    }
+
+    /**
      * Скінченний автомат (FSM) та відправка відкладеного запиту з черги:
      * Очікує / Помилка ->  Надіслати-> Надсилається -> Успіх -> Готово
      *                                                  -> Збій -> Помилка
@@ -587,7 +669,10 @@ fun MainScreen(
                 NavigationBar {
                     NavigationBarItem(
                         selected = currentTab == AppTab.CREATE_NOTE,
-                        onClick = { currentTab = AppTab.CREATE_NOTE },
+                        onClick = {
+                            currentTab = AppTab.CREATE_NOTE
+                            focusInputTrigger++
+                        },
                         icon = { Icon(Icons.Default.Add, contentDescription = "Створити нотатку") },
                         label = { Text("Створити нотатку") }
                     )
@@ -610,6 +695,8 @@ fun MainScreen(
                 onDelete = { deleteNote(it) },
                 onUpdate = { updateNote(it) },
                 onSend = { processQueueItem(it) },
+                initialEditMode = currentNote.id == 0L,
+                onSaveDraft = { saveDraftFromPreview(it) },
                 modifier = Modifier.padding(paddingValues)
             )
         } else if (currentTab == AppTab.ALL_NOTES) {
@@ -622,6 +709,12 @@ fun MainScreen(
                 modifier = Modifier.padding(paddingValues)
             )
         } else {
+            LaunchedEffect(focusInputTrigger) {
+                if (focusInputTrigger > 0) {
+                    noteInputFocusRequester.requestFocus()
+                    keyboardController?.show()
+                }
+            }
             LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
@@ -637,7 +730,9 @@ fun MainScreen(
                         value = inputText,
                         onValueChange = { inputText = it },
                         label = { Text("Введіть сиру думку чи плани...") },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .focusRequester(noteInputFocusRequester),
                         minLines = 3,
                         maxLines = 5
                     )
@@ -792,11 +887,44 @@ fun MainScreen(
                                         }
                                     }
                                     Spacer(modifier = Modifier.height(8.dp))
-                                    Button(
-                                        onClick = { saveNote(state.data, state.rawText) },
-                                        modifier = Modifier.fillMaxWidth()
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
-                                        Text("💾 Зберегти нотатку")
+                                        OutlinedButton(
+                                            onClick = {
+                                                selectedNote = NoteEntity(
+                                                    id = 0L,
+                                                    rawText = state.rawText,
+                                                    status = NoteStatus.COMPLETED,
+                                                    title = state.data.title,
+                                                    category = state.data.category,
+                                                    priority = state.data.priority,
+                                                    formatType = state.data.formatType,
+                                                    structuredContent = state.data.structuredContent,
+                                                    hasReminder = state.data.hasReminder,
+                                                    reminderDatetime = state.data.reminderDatetime,
+                                                    reasoning = state.data.reasoning
+                                                )
+                                            },
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Edit,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text("Змінити")
+                                        }
+                                        Button(
+                                            onClick = { saveNote(state.data, state.rawText) },
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text(text = "💾 Зберегти",
+                                                textAlign = TextAlign.Center,
+                                                maxLines = 1)
+                                        }
                                     }
                                 }
                             }
@@ -1405,30 +1533,45 @@ fun NoteDetailScreen(
     onDelete: (NoteEntity) -> Unit,
     onUpdate: (NoteEntity) -> Unit,
     onSend: (NoteEntity) -> Unit,
+    initialEditMode: Boolean = false,
+    onSaveDraft: (NoteEntity) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    var isEditing by remember { mutableStateOf(false) }
+    var isEditing by remember { mutableStateOf(initialEditMode) }
     var editedTitle by remember(note.id) { mutableStateOf(note.title) }
-    var editedContent by remember(note.id) { mutableStateOf(note.structuredContent) }
+    var editedContent by remember(note.id) { mutableStateOf(TextFieldValue(note.structuredContent)) }
+    var editedPriority by remember(note.id) { mutableStateOf(note.priority) }
+    var editedCategory by remember(note.id) { mutableStateOf(note.category) }
     var editedHasReminder by remember(note.id) { mutableStateOf(note.hasReminder) }
     var editedReminderDatetime by remember(note.id) { mutableStateOf(note.reminderDatetime) }
+    var priorityMenuExpanded by remember { mutableStateOf(false) }
+    var categoryMenuExpanded by remember { mutableStateOf(false) }
     var showReminderEditor by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
     var showAllDoneDialog by remember { mutableStateOf(false) }
 
     fun resetEditedFields() {
         editedTitle = note.title
-        editedContent = note.structuredContent
+        editedContent = TextFieldValue(note.structuredContent)
+        editedPriority = note.priority
+        editedCategory = note.category
         editedHasReminder = note.hasReminder
         editedReminderDatetime = note.reminderDatetime
+        priorityMenuExpanded = false
+        categoryMenuExpanded = false
         showReminderEditor = false
     }
 
     // У режимі редагування системний Back скасовує редагування, не закриваючи екран.
+    // Для чернетки з прев'ю AI (id == 0L) Back одразу повертає до прев'ю.
     BackHandler(enabled = isEditing) {
-        resetEditedFields()
-        isEditing = false
+        if (note.id == 0L) {
+            onBack()
+        } else {
+            resetEditedFields()
+            isEditing = false
+        }
     }
 
     val dateFormat = remember { SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault()) }
@@ -1481,26 +1624,108 @@ fun NoteDetailScreen(
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        Text(
-            text = if (note.title.isNotBlank()) note.title else "Чернетка запиту",
-            fontWeight = FontWeight.Bold,
-            fontSize = 22.sp
-        )
-        Spacer(modifier = Modifier.height(8.dp))
+        if (!isEditing) {
+            Text(
+                text = if (note.title.isNotBlank()) note.title else "Чернетка запиту",
+                fontWeight = FontWeight.Bold,
+                fontSize = 22.sp
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+        }
 
-        if (note.category.isNotBlank()) {
+        if (isEditing || note.category.isNotBlank()) {
+            val displayedCategory = (if (isEditing) editedCategory else note.category)
+                .ifBlank { "Без категорії" }
+            val displayedPriority = if (isEditing) editedPriority else note.priority
+            val (priorityLabel, priorityColor) = when (displayedPriority) {
+                "HIGH" -> "⚡ Високий" to Color(0xFFD32F2F)
+                "LOW" -> "☕ Низький" to Color(0xFF388E3C)
+                else -> "📌 Середній" to Color(0xFFF57C00)
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("🏷 ${note.category}", color = MaterialTheme.colorScheme.primary, fontSize = 14.sp)
-                val (priorityLabel, priorityColor) = when (note.priority) {
-                    "HIGH" -> "⚡ Високий" to Color(0xFFD32F2F)
-                    "LOW" -> "☕ Низький" to Color(0xFF388E3C)
-                    else -> "📌 Середній" to Color(0xFFF57C00)
+                Box {
+                    Row(
+                        modifier = Modifier
+                            .clickable(enabled = isEditing) { categoryMenuExpanded = true }
+                            .padding(vertical = 4.dp, horizontal = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = categoryIcon(displayedCategory),
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = displayedCategory,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontSize = 14.sp
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = isEditing && categoryMenuExpanded,
+                        onDismissRequest = { categoryMenuExpanded = false }
+                    ) {
+                        listOf(
+                            "Навчання",
+                            "Робота",
+                            "Покупки",
+                            "Особисте",
+                            "Плани",
+                            "Здоров'я",
+                            "Без категорії"
+                        ).forEach { category ->
+                            DropdownMenuItem(
+                                text = { Text(category) },
+                                onClick = {
+                                    editedCategory = category
+                                    categoryMenuExpanded = false
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = categoryIcon(category),
+                                        contentDescription = null
+                                    )
+                                }
+                            )
+                        }
+                    }
                 }
-                Text(priorityLabel, color = priorityColor, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+
+                Box {
+                    Text(
+                        text = priorityLabel,
+                        color = priorityColor,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        modifier = Modifier
+                            .clickable(enabled = isEditing) { priorityMenuExpanded = true }
+                            .padding(vertical = 4.dp, horizontal = 2.dp)
+                    )
+                    DropdownMenu(
+                        expanded = isEditing && priorityMenuExpanded,
+                        onDismissRequest = { priorityMenuExpanded = false }
+                    ) {
+                        listOf(
+                            "Низький" to "LOW",
+                            "Середній" to "MEDIUM",
+                            "Високий" to "HIGH"
+                        ).forEach { (label, value) ->
+                            DropdownMenuItem(
+                                text = { Text(label) },
+                                onClick = {
+                                    editedPriority = value
+                                    priorityMenuExpanded = false
+                                }
+                            )
+                        }
+                    }
+                }
             }
             Spacer(modifier = Modifier.height(4.dp))
         }
@@ -1522,7 +1747,9 @@ fun NoteDetailScreen(
             Spacer(modifier = Modifier.height(8.dp))
             OutlinedTextField(
                 value = editedContent,
-                onValueChange = { editedContent = it },
+                onValueChange = { newValue ->
+                    editedContent = continueChecklistOnEnter(editedContent, newValue)
+                },
                 label = { Text("Редагувати текст нотатки") },
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1591,26 +1818,34 @@ fun NoteDetailScreen(
             Button(
                 onClick = {
                     val updatedTitle = editedTitle.trim().ifEmpty { note.title }
-                    val updatedContent = editedContent
+                    val updatedContent = editedContent.text
                     val updatedNote = note.copy(
                         title = updatedTitle,
+                        category = editedCategory,
+                        priority = editedPriority,
                         structuredContent = updatedContent,
                         hasReminder = editedHasReminder,
                         reminderDatetime = editedReminderDatetime
                     )
-                    onUpdate(updatedNote)
 
-                    val reminderDatetime = editedReminderDatetime
-                    if (editedHasReminder && reminderDatetime != null && !isReminderPast(reminderDatetime)) {
-                        ReminderScheduler.scheduleReminder(
-                            context = context,
-                            noteId = note.id,
-                            title = updatedTitle,
-                            content = updatedContent,
-                            reminderDatetime = reminderDatetime
-                        )
+                    if (note.id == 0L) {
+                        // Чернетка з прев'ю AI: зберігаємо в Room і повертаємось до прев'ю.
+                        onSaveDraft(updatedNote)
                     } else {
-                        ReminderScheduler.cancelReminder(context, note.id)
+                        onUpdate(updatedNote)
+
+                        val reminderDatetime = editedReminderDatetime
+                        if (editedHasReminder && reminderDatetime != null && !isReminderPast(reminderDatetime)) {
+                            ReminderScheduler.scheduleReminder(
+                                context = context,
+                                noteId = note.id,
+                                title = updatedTitle,
+                                content = updatedContent,
+                                reminderDatetime = reminderDatetime
+                            )
+                        } else {
+                            ReminderScheduler.cancelReminder(context, note.id)
+                        }
                     }
                     isEditing = false
                 },
