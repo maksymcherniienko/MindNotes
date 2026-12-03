@@ -36,6 +36,20 @@ object ReminderScheduler {
     private val reminderFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
 
     /**
+     * Notification-specific preview formatting with support for the "-- " shorthand.
+     */
+    private fun formatChecklistPreview(text: String): String =
+        text.lines().joinToString("\n") { line ->
+            when {
+                line.startsWith("- [ ] ") || line.startsWith("-- ") || line.startsWith("☐ ") ->
+                    "\u2610 " + line.removePrefix("- [ ] ").removePrefix("-- ").removePrefix("☐ ")
+                line.startsWith("- [x] ") || line.startsWith("- [X] ") ->
+                    "\u2611 " + line.removePrefix("- [x] ").removePrefix("- [X] ")
+                else -> line
+            }
+        }
+
+    /**
      * Creates the high-importance notification channel used by all reminders.
      * Safe to call multiple times; Android keeps the existing channel configuration.
      */

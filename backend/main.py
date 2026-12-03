@@ -1,6 +1,8 @@
 import os
 import re
 import json
+import ssl
+import time
 import asyncio
 from datetime import datetime, timedelta
 from typing import Optional, List
@@ -152,6 +154,34 @@ MODEL_CASCADE = (
     "gemini-2.5-flash-lite",
 )
 MODEL_TIMEOUT_SECONDS = 3.5
+MODEL_TIMEOUT_MS = int(MODEL_TIMEOUT_SECONDS * 1000)
+CASCADE_TOTAL_BUDGET_SECONDS = 9.0
+
+
+def _is_non_transient_gemini_error(exc: Exception) -> bool:
+    """Network/DNS/SSL failures and invalid credentials cannot be fixed by
+    trying another model, so the cascade should stop immediately."""
+    if isinstance(exc, (OSError, ConnectionError, TimeoutError, asyncio.TimeoutError, ssl.SSLError)):
+        return True
+
+    error_name = type(exc).__name__.lower()
+    if any(
+        token in error_name
+        for token in ("connecterror", "connecttimeout", "readtimeout", "timeout", "networkerror", "proxyerror")
+    ):
+        return True
+
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    code_text = str(code).lower() if code is not None else ""
+    if "401" in code_text or "unauthenticated" in code_text:
+        return True
+
+    message = str(exc).lower()
+    if any(token in message for token in ("api_key_invalid", "api key not valid", "401 unauthorized", "unauthenticated")):
+        return True
+    if "invalid_argument" in message and any(token in message for token in ("api key", "api_key", "key")):
+        return True
+    return False
 
 
 @app.post("/api/v1/notes/analyze", response_model=NoteAnalyzeResponse, status_code=status.HTTP_200_OK)
@@ -164,7 +194,7 @@ async def analyze_note(request: NoteAnalyzeRequest):
             detail="Текст нотатки не може бути порожнім"
         )
 
-    api_key = os.getenv("GEMINI_API_KEY")
+    api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
     reference_now = resolve_reference_now(request.client_datetime, request.timezone)
     if not api_key:
         # Fallback якщо ключ не налаштовано
@@ -199,9 +229,19 @@ async def analyze_note(request: NoteAnalyzeRequest):
         """
 
     last_error: Optional[Exception] = None
+    cascade_started_at = time.monotonic()
+
     try:
-        client = genai.Client(api_key=api_key)
+        client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=MODEL_TIMEOUT_MS),
+        )
         for model_name in MODEL_CASCADE:
+            elapsed = time.monotonic() - cascade_started_at
+            remaining_budget = CASCADE_TOTAL_BUDGET_SECONDS - elapsed
+            if remaining_budget <= 0:
+                break
+
             try:
                 response = await asyncio.wait_for(
                     client.aio.models.generate_content(
@@ -212,19 +252,36 @@ async def analyze_note(request: NoteAnalyzeRequest):
                             temperature=0.2,
                         ),
                     ),
-                    timeout=MODEL_TIMEOUT_SECONDS,
+                    timeout=min(MODEL_TIMEOUT_SECONDS, remaining_budget),
                 )
                 data = json.loads(response.text)
                 return NoteAnalyzeResponse(**data)
             except Exception as e:
-                # Перехід до наступної моделі каскаду при 429, 500/503, 403/404, таймауті або збої відповіді
                 last_error = e
+                # Мережа/таймаут/невалідний ключ не виправляться іншою моделлю —
+                # одразу переходимо до локального рушія.
+                if _is_non_transient_gemini_error(e):
+                    break
+                # Інші збої (429, 500/503, 403/404, невалідний JSON) — пробуємо наступну модель.
                 continue
     except Exception as e:
         last_error = e
 
     # Якщо збій усіх моделей каскаду або мережі — повертаємо результат локального рушія
-    fallback = local_analyze(clean_text, reference_now)
+    try:
+        fallback = local_analyze(clean_text, reference_now)
+    except Exception as fallback_error:
+        last_error = fallback_error
+        fallback = NoteAnalyzeResponse(
+            title=" ".join(clean_text.split()[:4]).capitalize(),
+            category="Особисте",
+            priority="MEDIUM",
+            format_type="TEXT",
+            structured_content=clean_text,
+            has_reminder=False,
+            reminder_datetime=None,
+            reasoning="Локальний аналіз недоступний; збережено сирий текст.",
+        )
     if last_error is not None:
         fallback.reasoning += f" (Збій AI: {str(last_error)[:50]})"
     return fallback

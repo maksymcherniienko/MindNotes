@@ -22,13 +22,14 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.items as staggeredItems
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -41,6 +42,7 @@ import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -56,6 +58,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -136,8 +139,8 @@ fun categoryIcon(category: String): ImageVector = when (category) {
 fun formatChecklistPreview(text: String): String =
     text.lines().joinToString("\n") { line ->
         when {
-            line.startsWith("- [ ] ") || line.startsWith("☐ ") ->
-                "\u2610 " + line.removePrefix("- [ ] ").removePrefix("☐ ")
+            line.startsWith("- [ ] ") || line.startsWith("-- ") || line.startsWith("☐ ") ->
+                "\u2610 " + line.removePrefix("- [ ] ").removePrefix("-- ").removePrefix("☐ ")
             line.startsWith("- [x] ") || line.startsWith("- [X] ") ->
                 "\u2611 " + line.removePrefix("- [x] ").removePrefix("- [X] ")
             else -> line
@@ -145,6 +148,18 @@ fun formatChecklistPreview(text: String): String =
     }
 
 private val reminderDateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+
+private fun defaultReminderDatetime(): String =
+    LocalDateTime.now().plusHours(1).withMinute(0).format(reminderDateTimeFormatter)
+
+private fun toEditableChecklistContent(text: String): String =
+    text.lines().joinToString("\n") { line ->
+        if (line.startsWith("- [ ] ")) {
+            "-- " + line.removePrefix("- [ ] ")
+        } else {
+            line
+        }
+    }
 
 fun isReminderPast(reminderDatetime: String?): Boolean {
     if (reminderDatetime.isNullOrBlank()) return false
@@ -156,7 +171,7 @@ fun isReminderPast(reminderDatetime: String?): Boolean {
     }
 }
 
-private val checklistItemPrefixes = listOf("- [ ] ", "- [x] ", "- [X] ")
+private val checklistItemPrefixes = listOf("-- ", "- [ ] ", "- [x] ", "- [X] ")
 
 /**
  * Auto-continues checklist items when Enter is pressed in the note editor.
@@ -196,7 +211,7 @@ fun continueChecklistOnEnter(
     }
 
     // Continue the list with a fresh unchecked item and place the cursor after its prefix.
-    val insertedPrefix = "- [ ] "
+    val insertedPrefix = "-- "
     val updatedText = newText.substring(0, insertIndex + 1) +
         insertedPrefix +
         newText.substring(insertIndex + 1)
@@ -386,6 +401,7 @@ fun MainScreen(
     var currentTab by remember { mutableStateOf(AppTab.CREATE_NOTE) }
     var selectedNoteIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     val isSelectionMode = selectedNoteIds.isNotEmpty()
+    val isImeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
     // Відкриваємо нотатку з push-сповіщення (холодний старт або вже запущений застосунок).
     val noteIdToOpen = pendingOpenNoteId.longValue
@@ -456,10 +472,11 @@ fun MainScreen(
                 uiState = UiState.Success(result, trimmed)
                 showAppSnackbar("Нотатку успішно опрацьовано бекендом!")
             } catch (e: Exception) {
-                if (e is SocketTimeoutException) {
-                    showAppSnackbar("⏳ Перевищено час очікування відповіді від сервера.")
-                }
-                uiState = UiState.Error(getReadableErrorMessage(e), trimmed)
+                // Мережа, cold start Render або помилка сервера: аналізуємо локально,
+                // щоб замість екрана помилки відкрити звичайний прев'ю-екран.
+                val fallbackResult = LocalNoteAnalyzer.analyze(trimmed)
+                uiState = UiState.Success(fallbackResult, trimmed)
+                showAppSnackbar("Сервер недоступний — нотатку оброблено локально")
             }
         }
     }
@@ -665,7 +682,7 @@ fun MainScreen(
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
-            if (selectedNote == null) {
+            if (selectedNote == null && !isImeVisible) {
                 NavigationBar {
                     NavigationBarItem(
                         selected = currentTab == AppTab.CREATE_NOTE,
@@ -697,7 +714,9 @@ fun MainScreen(
                 onSend = { processQueueItem(it) },
                 initialEditMode = currentNote.id == 0L,
                 onSaveDraft = { saveDraftFromPreview(it) },
-                modifier = Modifier.padding(paddingValues)
+                modifier = Modifier
+                    .padding(paddingValues)
+                    .consumeWindowInsets(paddingValues)
             )
         } else if (currentTab == AppTab.ALL_NOTES) {
             AllNotesScreen(
@@ -715,272 +734,312 @@ fun MainScreen(
                     keyboardController?.show()
                 }
             }
-            LazyColumn(
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(paddingValues)
+                    .consumeWindowInsets(paddingValues)
+                    .imePadding()
+                    .verticalScroll(rememberScrollState())
                     .padding(16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                item {
-                    Text("MindNotes", fontSize = 24.sp, fontWeight = FontWeight.Bold)
-                    Spacer(modifier = Modifier.height(16.dp))
+                Text("MindNotes", fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                Spacer(modifier = Modifier.height(16.dp))
 
-                    OutlinedTextField(
-                        value = inputText,
-                        onValueChange = { inputText = it },
-                        label = { Text("Введіть сиру думку чи плани...") },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .focusRequester(noteInputFocusRequester),
-                        minLines = 3,
-                        maxLines = 5
-                    )
-                    Spacer(modifier = Modifier.height(12.dp))
+                OutlinedTextField(
+                    value = inputText,
+                    onValueChange = { inputText = it },
+                    label = { Text("Введіть сиру думку чи плани...") },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(noteInputFocusRequester),
+                    minLines = 3,
+                    maxLines = 5
+                )
+                Spacer(modifier = Modifier.height(12.dp))
 
-                    // Дві кнопки: онлайн-аналіз або відкладене збереження в чергу
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                // Дві кнопки: онлайн-аналіз або відкладене збереження в чергу
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = { sendOnlineRequest() },
+                        modifier = Modifier.weight(1f),
+                        enabled = uiState !is UiState.Loading
                     ) {
-                        Button(
-                            onClick = { sendOnlineRequest() },
-                            modifier = Modifier.weight(1f),
-                            enabled = uiState !is UiState.Loading
-                        ) {
-                            Text("Аналізувати...")
-                        }
-                        OutlinedButton(
-                            onClick = { saveDraftToQueue() },
-                            modifier = Modifier.weight(1f),
-                            enabled = uiState !is UiState.Loading && inputText.trim().isNotBlank()
-                        ) {
-                            Text("⏳ В чергу (офлайн)")
-                        }
+                        Text("Аналізувати...")
                     }
+                    OutlinedButton(
+                        onClick = { saveDraftToQueue() },
+                        modifier = Modifier.weight(1f),
+                        enabled = uiState !is UiState.Loading && inputText.trim().isNotBlank()
+                    ) {
+                        Text("⏳ В чергу (офлайн)")
+                    }
+                }
 
-                    Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(16.dp))
 
-                    when (val state = uiState) {
-                        is UiState.Idle -> {
-                            Text(
-                                "Введіть текст та натисніть «Аналізувати» або збережіть в чергу для відкладеної відправки.",
-                                color = Color.Gray,
-                                fontSize = 13.sp
-                            )
+                when (val state = uiState) {
+                    is UiState.Idle -> {
+                        Text(
+                            "Введіть текст та натисніть «Аналізувати» або збережіть в чергу для відкладеної відправки.",
+                            color = Color.Gray,
+                            fontSize = 13.sp
+                        )
+                    }
+                    is UiState.Loading -> {
+                        CircularProgressIndicator()
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text("Бекенд обробляє запит через Gemini...")
+                    }
+                    is UiState.Success -> {
+                        var showReminderEditor by remember(state.data.reminderDatetime) {
+                            mutableStateOf(false)
                         }
-                        is UiState.Loading -> {
-                            CircularProgressIndicator()
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Text("Бекенд обробляє запит через Gemini...")
-                        }
-                        is UiState.Success -> {
-                            var showReminderEditor by remember(state.data.reminderDatetime) {
-                                mutableStateOf(false)
-                            }
-                            Card(
-                                modifier = Modifier.fillMaxWidth(),
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
-                            ) {
-                                Column(modifier = Modifier.padding(16.dp)) {
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                        ) {
+                            Column(modifier = Modifier.padding(16.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "📌 Заголовок: ${state.data.title}",
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 18.sp,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(onClick = { uiState = UiState.Idle }) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "Закрити"
+                                        )
+                                    }
+                                }
+                                Text("🏷 Категорія: ${state.data.category}", color = MaterialTheme.colorScheme.primary)
+                                val (priorityLabel, priorityColor) = when (state.data.priority) {
+                                    "HIGH" -> "⚡ Високий" to Color(0xFFD32F2F)
+                                    "LOW" -> "☕ Низький" to Color(0xFF388E3C)
+                                    else -> "📌 Середній" to Color(0xFFF57C00)
+                                }
+                                Text("⚡ Пріоритет: $priorityLabel", color = priorityColor, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text("📝 Структурований текст:")
+                                FormattedNoteContent(
+                                    content = state.data.structuredContent,
+                                    formatType = state.data.formatType,
+                                    onContentChange = { updated ->
+                                        uiState = state.copy(
+                                            data = state.data.copy(structuredContent = updated)
+                                        )
+                                    }
+                                )
+                                val reminderDatetime = state.data.reminderDatetime
+                                if (state.data.hasReminder && reminderDatetime != null) {
+                                    val reminderPast = isReminderPast(reminderDatetime)
+                                    val reminderColor = if (reminderPast) {
+                                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f)
+                                    } else {
+                                        Color(0xFFFF4545)
+                                    }
+                                    Spacer(modifier = Modifier.height(8.dp))
                                     Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { showReminderEditor = true },
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Text(
-                                            text = "📌 Заголовок: ${state.data.title}",
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 18.sp,
+                                            text = "⏰: $reminderDatetime",
+                                            color = reminderColor,
                                             modifier = Modifier.weight(1f)
                                         )
-                                        IconButton(onClick = { uiState = UiState.Idle }) {
+                                        Icon(
+                                            imageVector = Icons.Default.Edit,
+                                            contentDescription = "Редагувати нагадування",
+                                            tint = reminderColor,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        IconButton(
+                                            onClick = {
+                                                uiState = state.copy(
+                                                    data = state.data.copy(
+                                                        hasReminder = false,
+                                                        reminderDatetime = null
+                                                    )
+                                                )
+                                                showReminderEditor = false
+                                            }
+                                        ) {
                                             Icon(
                                                 imageVector = Icons.Default.Close,
-                                                contentDescription = "Закрити"
+                                                contentDescription = "Видалити нагадування",
+                                                tint = reminderColor
                                             )
                                         }
                                     }
-                                    Text("🏷 Категорія: ${state.data.category}", color = MaterialTheme.colorScheme.primary)
-                                    val (priorityLabel, priorityColor) = when (state.data.priority) {
-                                        "HIGH" -> "⚡ Високий" to Color(0xFFD32F2F)
-                                        "LOW" -> "☕ Низький" to Color(0xFF388E3C)
-                                        else -> "📌 Середній" to Color(0xFFF57C00)
-                                    }
-                                    Text("⚡ Пріоритет: $priorityLabel", color = priorityColor, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                                    Spacer(modifier = Modifier.height(8.dp))
-                                    Text("📝 Структурований текст:")
-                                    FormattedNoteContent(
-                                        content = state.data.structuredContent,
-                                        formatType = state.data.formatType,
-                                        onContentChange = { updated ->
-                                            uiState = state.copy(
-                                                data = state.data.copy(structuredContent = updated)
-                                            )
-                                        }
-                                    )
-                                    val reminderDatetime = state.data.reminderDatetime
-                                    if (state.data.hasReminder && reminderDatetime != null) {
-                                        val reminderPast = isReminderPast(reminderDatetime)
-                                        val reminderColor = if (reminderPast) {
-                                            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f)
-                                        } else {
-                                            Color(0xFFFF4545)
-                                        }
-                                        Spacer(modifier = Modifier.height(8.dp))
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clickable { showReminderEditor = true },
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text(
-                                                text = "⏰ Нагадування: $reminderDatetime",
-                                                color = reminderColor,
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                            Icon(
-                                                imageVector = Icons.Default.Edit,
-                                                contentDescription = "Редагувати нагадування",
-                                                tint = reminderColor,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                            IconButton(
-                                                onClick = {
-                                                    uiState = state.copy(
-                                                        data = state.data.copy(
-                                                            hasReminder = false,
-                                                            reminderDatetime = null
-                                                        )
-                                                    )
-                                                    showReminderEditor = false
-                                                }
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Default.Close,
-                                                    contentDescription = "Видалити нагадування",
-                                                    tint = reminderColor
-                                                )
-                                            }
-                                        }
 
-                                        if (showReminderEditor) {
-                                            ReminderEditDialog(
-                                                initialDatetime = reminderDatetime,
-                                                onDismiss = { showReminderEditor = false },
-                                                onConfirm = { newDatetime ->
-                                                    uiState = state.copy(
-                                                        data = state.data.copy(
-                                                            reminderDatetime = newDatetime
-                                                        )
+                                    if (showReminderEditor) {
+                                        ReminderEditDialog(
+                                            initialDatetime = reminderDatetime,
+                                            onDismiss = { showReminderEditor = false },
+                                            onConfirm = { newDatetime ->
+                                                uiState = state.copy(
+                                                    data = state.data.copy(
+                                                        reminderDatetime = newDatetime
                                                     )
-                                                },
-                                                onDeleteReminder = {
-                                                    uiState = state.copy(
-                                                        data = state.data.copy(
-                                                            hasReminder = false,
-                                                            reminderDatetime = null
-                                                        )
-                                                    )
-                                                }
-                                            )
-                                        }
-                                    }
-                                    Spacer(modifier = Modifier.height(8.dp))
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        OutlinedButton(
-                                            onClick = {
-                                                selectedNote = NoteEntity(
-                                                    id = 0L,
-                                                    rawText = state.rawText,
-                                                    status = NoteStatus.COMPLETED,
-                                                    title = state.data.title,
-                                                    category = state.data.category,
-                                                    priority = state.data.priority,
-                                                    formatType = state.data.formatType,
-                                                    structuredContent = state.data.structuredContent,
-                                                    hasReminder = state.data.hasReminder,
-                                                    reminderDatetime = state.data.reminderDatetime,
-                                                    reasoning = state.data.reasoning
                                                 )
                                             },
-                                            modifier = Modifier.weight(1f)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.Edit,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                            Spacer(modifier = Modifier.width(6.dp))
-                                            Text("Змінити")
-                                        }
-                                        Button(
-                                            onClick = { saveNote(state.data, state.rawText) },
-                                            modifier = Modifier.weight(1f)
-                                        ) {
-                                            Text(text = "💾 Зберегти",
-                                                textAlign = TextAlign.Center,
-                                                maxLines = 1)
-                                        }
+                                            onDeleteReminder = {
+                                                uiState = state.copy(
+                                                    data = state.data.copy(
+                                                        hasReminder = false,
+                                                        reminderDatetime = null
+                                                    )
+                                                )
+                                            }
+                                        )
+                                    }
+                                } else {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    OutlinedButton(
+                                        onClick = { showReminderEditor = true },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Notifications,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text("Додати нагадування")
+                                    }
+
+                                    if (showReminderEditor) {
+                                        ReminderEditDialog(
+                                            initialDatetime = defaultReminderDatetime(),
+                                            onDismiss = { showReminderEditor = false },
+                                            onConfirm = { newDatetime ->
+                                                uiState = state.copy(
+                                                    data = state.data.copy(
+                                                        hasReminder = true,
+                                                        reminderDatetime = newDatetime
+                                                    )
+                                                )
+                                                showReminderEditor = false
+                                            },
+                                            onDeleteReminder = {
+                                                uiState = state.copy(
+                                                    data = state.data.copy(
+                                                        hasReminder = false,
+                                                        reminderDatetime = null
+                                                    )
+                                                )
+                                                showReminderEditor = false
+                                            }
+                                        )
                                     }
                                 }
-                            }
-                        }
-                        is UiState.Error -> {
-                            Card(
-                                modifier = Modifier.fillMaxWidth(),
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
-                            ) {
-                                Column(modifier = Modifier.padding(14.dp)) {
-                                    Text(
-                                        text = state.message,
-                                        color = MaterialTheme.colorScheme.onErrorContainer,
-                                        fontSize = 14.sp
-                                    )
-                                    Spacer(modifier = Modifier.height(10.dp))
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            selectedNote = NoteEntity(
+                                                id = 0L,
+                                                rawText = state.rawText,
+                                                status = NoteStatus.COMPLETED,
+                                                title = state.data.title,
+                                                category = state.data.category,
+                                                priority = state.data.priority,
+                                                formatType = state.data.formatType,
+                                                structuredContent = state.data.structuredContent,
+                                                hasReminder = state.data.hasReminder,
+                                                reminderDatetime = state.data.reminderDatetime,
+                                                reasoning = state.data.reasoning
+                                            )
+                                        },
+                                        modifier = Modifier.weight(1f)
                                     ) {
-                                        OutlinedButton(
-                                            onClick = { sendOnlineRequest() },
-                                            modifier = Modifier.weight(1f)
-                                        ) {
-                                            Text("Повторити")
-                                        }
-                                        if (state.rawText.isNotBlank()) {
-                                            Button(
-                                                onClick = { saveDraftToQueue(state.rawText) },
-                                                modifier = Modifier.weight(1f)
-                                            ) {
-                                                Text("Зберегти в чергу")
-                                            }
-                                        }
+                                        Icon(
+                                            imageVector = Icons.Default.Edit,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Змінити")
+                                    }
+                                    Button(
+                                        onClick = { saveNote(state.data, state.rawText) },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text(text = "💾 Зберегти",
+                                            textAlign = TextAlign.Center,
+                                            maxLines = 1)
                                     }
                                 }
                             }
                         }
                     }
-
-                    if (savedNotes.isNotEmpty()) {
-                        Spacer(modifier = Modifier.height(24.dp))
-                        HorizontalDivider()
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Text(
-                            text = "Останні нотатки",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 16.sp,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
+                    is UiState.Error -> {
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+                        ) {
+                            Column(modifier = Modifier.padding(14.dp)) {
+                                Text(
+                                    text = state.message,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    fontSize = 14.sp
+                                )
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { sendOnlineRequest() },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Повторити")
+                                    }
+                                    if (state.rawText.isNotBlank()) {
+                                        Button(
+                                            onClick = { saveDraftToQueue(state.rawText) },
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text("Зберегти в чергу")
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
                 if (savedNotes.isNotEmpty()) {
-                    items(savedNotes.take(3), key = { it.id }) { note ->
+                    Spacer(modifier = Modifier.height(24.dp))
+                    HorizontalDivider()
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = "Останні нотатки",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
+
+                if (savedNotes.isNotEmpty()) {
+                    savedNotes.take(3).forEach { note ->
                         val isItemSending = note.status == NoteStatus.SENDING || activeSendingIds.contains(note.id)
                         NoteQueueCard(
                             note = note,
@@ -1296,7 +1355,7 @@ fun NoteGridCard(
 
             if (note.hasReminder && note.reminderDatetime != null) {
                 Text(
-                    text = "⏰ Нагадування: ${note.reminderDatetime}",
+                    text = "⏰: ${note.reminderDatetime}",
                     color = if (isReminderPast(note.reminderDatetime)) {
                         MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f)
                     } else {
@@ -1400,7 +1459,7 @@ fun NoteQueueCard(
             if (note.hasReminder && note.reminderDatetime != null) {
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "⏰ Нагадування: ${note.reminderDatetime}",
+                    text = "⏰: ${note.reminderDatetime}",
                     fontSize = 11.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -1540,7 +1599,7 @@ fun NoteDetailScreen(
     val context = LocalContext.current
     var isEditing by remember { mutableStateOf(initialEditMode) }
     var editedTitle by remember(note.id) { mutableStateOf(note.title) }
-    var editedContent by remember(note.id) { mutableStateOf(TextFieldValue(note.structuredContent)) }
+    var editedContent by remember(note.id) { mutableStateOf(TextFieldValue(toEditableChecklistContent(note.structuredContent))) }
     var editedPriority by remember(note.id) { mutableStateOf(note.priority) }
     var editedCategory by remember(note.id) { mutableStateOf(note.category) }
     var editedHasReminder by remember(note.id) { mutableStateOf(note.hasReminder) }
@@ -1553,7 +1612,7 @@ fun NoteDetailScreen(
 
     fun resetEditedFields() {
         editedTitle = note.title
-        editedContent = TextFieldValue(note.structuredContent)
+        editedContent = TextFieldValue(toEditableChecklistContent(note.structuredContent))
         editedPriority = note.priority
         editedCategory = note.category
         editedHasReminder = note.hasReminder
@@ -1580,6 +1639,8 @@ fun NoteDetailScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
+            .imePadding()
+            .verticalScroll(rememberScrollState())
             .padding(16.dp)
     ) {
         Row(
@@ -1751,9 +1812,7 @@ fun NoteDetailScreen(
                     editedContent = continueChecklistOnEnter(editedContent, newValue)
                 },
                 label = { Text("Редагувати текст нотатки") },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
+                modifier = Modifier.fillMaxWidth(),
                 minLines = 5
             )
 
@@ -1773,7 +1832,7 @@ fun NoteDetailScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "⏰ Нагадування: $editedReminder",
+                        text = "⏰: $editedReminder",
                         color = reminderColor,
                         fontSize = 14.sp,
                         modifier = Modifier.weight(1f)
@@ -1812,6 +1871,37 @@ fun NoteDetailScreen(
                         }
                     )
                 }
+            } else {
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = { showReminderEditor = true },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Notifications,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Додати нагадування")
+                }
+
+                if (showReminderEditor) {
+                    ReminderEditDialog(
+                        initialDatetime = defaultReminderDatetime(),
+                        onDismiss = { showReminderEditor = false },
+                        onConfirm = { newDatetime ->
+                            editedHasReminder = true
+                            editedReminderDatetime = newDatetime
+                            showReminderEditor = false
+                        },
+                        onDeleteReminder = {
+                            editedHasReminder = false
+                            editedReminderDatetime = null
+                            showReminderEditor = false
+                        }
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.height(12.dp))
@@ -1819,10 +1909,18 @@ fun NoteDetailScreen(
                 onClick = {
                     val updatedTitle = editedTitle.trim().ifEmpty { note.title }
                     val updatedContent = editedContent.text
+                    val hasChecklistLines = updatedContent.lines().any { line ->
+                        line.startsWith("-- ") ||
+                            line.startsWith("- [ ] ") ||
+                            line.startsWith("- [x] ") ||
+                            line.startsWith("- [X] ")
+                    }
+                    val updatedFormatType = if (hasChecklistLines) "CHECKLIST" else note.formatType
                     val updatedNote = note.copy(
                         title = updatedTitle,
                         category = editedCategory,
                         priority = editedPriority,
+                        formatType = updatedFormatType,
                         structuredContent = updatedContent,
                         hasReminder = editedHasReminder,
                         reminderDatetime = editedReminderDatetime
@@ -1854,7 +1952,7 @@ fun NoteDetailScreen(
                 Text("💾 Зберегти зміни")
             }
         } else {
-            Column(modifier = Modifier.weight(1f)) {
+            Column {
                 if (note.rawText.isNotBlank() && note.status != NoteStatus.COMPLETED) {
                     Text("Вхідний запит:", fontWeight = FontWeight.Bold, fontSize = 14.sp)
                     Text(note.rawText, fontSize = 16.sp)
@@ -1868,11 +1966,14 @@ fun NoteDetailScreen(
                             onUpdate(note.copy(structuredContent = updated))
 
                             val checkboxLines = updated.lines().filter {
-                                it.startsWith("- [ ] ") ||
+                                it.startsWith("-- ") ||
+                                    it.startsWith("- [ ] ") ||
                                     it.startsWith("- [x] ") ||
                                     it.startsWith("- [X] ")
                             }
-                            if (checkboxLines.isNotEmpty() && checkboxLines.none { it.startsWith("- [ ] ") }) {
+                            if (checkboxLines.isNotEmpty() && checkboxLines.none {
+                                    it.startsWith("-- ") || it.startsWith("- [ ] ")
+                                }) {
                                 showAllDoneDialog = true
                             }
                         }
@@ -1884,7 +1985,7 @@ fun NoteDetailScreen(
         if (!isEditing && note.hasReminder && note.reminderDatetime != null) {
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "⏰ Нагадування: ${note.reminderDatetime}",
+                text = "⏰: ${note.reminderDatetime}",
                 color = if (isReminderPast(note.reminderDatetime)) {
                     MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f)
                 } else {
@@ -1971,7 +2072,12 @@ fun FormattedNoteContent(
 ) {
     val lines = remember(content) { content.split("\n") }
     val isChecklist = remember(content, formatType) {
-        formatType == "CHECKLIST" || lines.any { it.startsWith("- [ ] ") || it.startsWith("- [x] ") || it.startsWith("- [X] ") }
+        formatType == "CHECKLIST" || lines.any {
+            it.startsWith("-- ") ||
+                it.startsWith("- [ ] ") ||
+                it.startsWith("- [x] ") ||
+                it.startsWith("- [X] ")
+        }
     }
 
     if (!isChecklist) {
@@ -1982,17 +2088,19 @@ fun FormattedNoteContent(
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         lines.forEachIndexed { index, line ->
             val isChecked = line.startsWith("- [x] ") || line.startsWith("- [X] ")
-            val isUncheckedCheckbox = line.startsWith("- [ ] ")
+            val isUncheckedCheckbox = line.startsWith("-- ") || line.startsWith("- [ ] ")
             val isPlainListItem = formatType == "CHECKLIST" && (line.startsWith("- ") || line.startsWith("* ")) && !isChecked && !isUncheckedCheckbox
 
             if (isChecked || isUncheckedCheckbox || isPlainListItem) {
                 val itemText = when {
-                    isChecked || isUncheckedCheckbox -> line.substring(6)
+                    line.startsWith("- [x] ") || line.startsWith("- [X] ") -> line.substring(6)
+                    line.startsWith("- [ ] ") -> line.substring(6)
+                    line.startsWith("-- ") -> line.substring(3)
                     else -> line.substring(2)
                 }
                 val toggleLine = {
                     val updatedLines = lines.toMutableList()
-                    updatedLines[index] = if (isChecked) "- [ ] $itemText" else "- [x] $itemText"
+                    updatedLines[index] = if (isChecked) "-- $itemText" else "- [x] $itemText"
                     onContentChange(updatedLines.joinToString("\n"))
                 }
                 Row(
