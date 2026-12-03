@@ -4,6 +4,7 @@ import json
 import asyncio
 from datetime import datetime, timedelta
 from typing import Optional, List
+from zoneinfo import ZoneInfo
 from fastapi import FastAPI, HTTPException, status
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
@@ -27,6 +28,16 @@ class NoteAnalyzeRequest(BaseModel):
         description="Неструктурований текст нотатки від користувача",
         examples=["В п'ятницю о 16:00 треба купити молоко та доробити лабораторну"]
     )
+    client_datetime: Optional[str] = Field(
+        default=None,
+        description="Локальні дата та час пристрою користувача у форматі 'YYYY-MM-DD HH:MM'",
+        examples=["2026-12-03 14:30"]
+    )
+    timezone: Optional[str] = Field(
+        default=None,
+        description="IANA-ідентифікатор часового поясу пристрою користувача",
+        examples=["Europe/Kyiv"]
+    )
 
 class NoteAnalyzeResponse(BaseModel):
     title: str
@@ -40,8 +51,35 @@ class NoteAnalyzeResponse(BaseModel):
 
 
 # --- Fallback NLP функція (офлайн/без API ключа) ---
-def local_analyze(text: str) -> NoteAnalyzeResponse:
+def resolve_reference_now(client_datetime: Optional[str], timezone_name: Optional[str]) -> datetime:
+    """Повертає локальний час клієнта як опорну точку для відносних дат."""
+    tz: Optional[ZoneInfo] = None
+    if timezone_name:
+        try:
+            tz = ZoneInfo(timezone_name)
+        except Exception:
+            tz = None
+
+    if client_datetime:
+        try:
+            parsed = datetime.strptime(client_datetime, "%Y-%m-%d %H:%M")
+            if tz is not None:
+                parsed = parsed.replace(tzinfo=tz)
+            return parsed
+        except (ValueError, TypeError):
+            pass
+
+    if tz is not None:
+        return datetime.now(tz)
+
+    return datetime.now(ZoneInfo("Europe/Kyiv"))
+
+
+def local_analyze(text: str, now: Optional[datetime] = None) -> NoteAnalyzeResponse:
     lower = text.lower()
+
+    if now is None:
+        now = datetime.now(ZoneInfo("Europe/Kyiv"))
 
     # Визначення категорії
     category = "Особисте"
@@ -55,8 +93,7 @@ def local_analyze(text: str) -> NoteAnalyzeResponse:
         category = "Здоров'я"
 
     # Виявлення дати/часу
-    # Динамічний розрахунок від поточного часу
-    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+    # Динамічний розрахунок від локального часу клієнта (або сервера)
     has_reminder = False
     reminder_time = None
     if "завтра" in lower:
@@ -128,15 +165,16 @@ async def analyze_note(request: NoteAnalyzeRequest):
         )
 
     api_key = os.getenv("GEMINI_API_KEY")
+    reference_now = resolve_reference_now(request.client_datetime, request.timezone)
     if not api_key:
         # Fallback якщо ключ не налаштовано
-        return local_analyze(clean_text)
+        return local_analyze(clean_text, reference_now)
 
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M (%A)")
+    now_str = reference_now.strftime("%Y-%m-%d %H:%M (%A)")
 
     prompt = f"""
         Ти — аналізатор нотаток.
-        Поточний реальний час та дата на пристрої/сервері: {now_str}.
+        Поточний реальний час та дата на пристрої користувача: {now_str} (часовий пояс: {request.timezone or "Europe/Kyiv"}).
         Усі відносні дати ("завтра", "у п'ятницю", "післязавтра", "через 2 години") розраховуй виключно відносно цієї поточної дати!
 
         Оброби цей текст:
@@ -186,7 +224,7 @@ async def analyze_note(request: NoteAnalyzeRequest):
         last_error = e
 
     # Якщо збій усіх моделей каскаду або мережі — повертаємо результат локального рушія
-    fallback = local_analyze(clean_text)
+    fallback = local_analyze(clean_text, reference_now)
     if last_error is not None:
         fallback.reasoning += f" (Збій AI: {str(last_error)[:50]})"
     return fallback

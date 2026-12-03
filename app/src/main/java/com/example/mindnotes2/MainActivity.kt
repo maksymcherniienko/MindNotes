@@ -83,6 +83,7 @@ import java.text.SimpleDateFormat
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.LocalTime
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Collections
 import java.util.Date
@@ -1807,7 +1808,7 @@ fun getReadableErrorMessage(e: Throwable): String {
 
 // Функція виклику бекенду
 suspend fun callBackendApi(rawText: String): NoteResponse = withContext(Dispatchers.IO) {
-    val url = URL("http://127.0.0.1:8000/api/v1/notes/analyze")
+    val url = URL("https://mindnotes-agux.onrender.com/api/v1/notes/analyze")
     val conn = (url.openConnection() as HttpURLConnection).apply {
         requestMethod = "POST"
         setRequestProperty("Content-Type", "application/json; charset=UTF-8")
@@ -1816,7 +1817,16 @@ suspend fun callBackendApi(rawText: String): NoteResponse = withContext(Dispatch
         doOutput = true
     }
 
-    val body = JSONObject().apply { put("text", rawText) }
+    // Локальні дата/час і часовий пояс пристрою для коректного розрахунку відносних нагадувань.
+    val clientDatetime = LocalDateTime.now()
+        .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
+    val timezone = ZoneId.systemDefault().id
+
+    val body = JSONObject().apply {
+        put("text", rawText)
+        put("client_datetime", clientDatetime)
+        put("timezone", timezone)
+    }
     OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(body.toString()) }
 
     val code = conn.responseCode
