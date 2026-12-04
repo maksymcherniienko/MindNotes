@@ -127,7 +127,7 @@ def local_analyze(
         target_date = now + timedelta(days=2)
         reminder_time = target_date.strftime("%Y-%m-%d 10:00")
         has_reminder = True
-    elif any(w in lower for w in ["дедлайн", "зустріч", "о ", "в "]):
+    elif re.search(r"\bдедлайн\b|\bзустріч\b|\b[ов]\s+\d{1,2}(?::\d{2})?\b", lower):
         target_date = now + timedelta(hours=3)
         reminder_time = target_date.strftime("%Y-%m-%d %H:00")
         has_reminder = True

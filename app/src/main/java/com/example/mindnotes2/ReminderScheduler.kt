@@ -35,6 +35,23 @@ object ReminderScheduler {
     const val ACTION_SNOOZE_10M = "com.example.mindnotes2.ACTION_SNOOZE_10M"
     const val EXTRA_OPEN_RESCHEDULE_DIALOG = "extra_open_reschedule_dialog"
 
+    // The low 30 bits hold the note id and the two high bits select the intent kind.
+    // This gives each intent type its own non-overlapping request-code range, so a
+    // snooze/reschedule intent can never overwrite an unrelated notification intent.
+    private const val REQUEST_CODE_NOTE_MASK = 0x3FFFFFFF
+    private const val REQUEST_CODE_CONTENT = 0x00000000
+    private const val REQUEST_CODE_SNOOZE = 0x40000000
+    private const val REQUEST_CODE_RESCHEDULE = Int.MIN_VALUE // 0x80000000
+
+    fun contentRequestCode(noteId: Long): Int =
+        REQUEST_CODE_CONTENT or (noteId.toInt() and REQUEST_CODE_NOTE_MASK)
+
+    fun snoozeRequestCode(noteId: Long): Int =
+        REQUEST_CODE_SNOOZE or (noteId.toInt() and REQUEST_CODE_NOTE_MASK)
+
+    fun rescheduleRequestCode(noteId: Long): Int =
+        REQUEST_CODE_RESCHEDULE or (noteId.toInt() and REQUEST_CODE_NOTE_MASK)
+
     private val reminderFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
 
     /**
@@ -196,15 +213,13 @@ class ReminderReceiver : BroadcastReceiver() {
             CoroutineScope(Dispatchers.IO).launch {
                 try {
                     val noteDao = AppDatabase.getInstance(appContext).noteDao()
-                    val note = noteDao.getNoteById(noteId)
-                    if (note != null) {
-                        noteDao.update(
-                            note.copy(
-                                hasReminder = true,
-                                reminderDatetime = newDatetime
-                            )
+                    val note = noteDao.getNoteById(noteId) ?: return@launch
+                    noteDao.update(
+                        note.copy(
+                            hasReminder = true,
+                            reminderDatetime = newDatetime
                         )
-                    }
+                    )
                     ReminderScheduler.scheduleReminder(
                         context = appContext,
                         noteId = noteId,
@@ -237,7 +252,7 @@ class ReminderReceiver : BroadcastReceiver() {
 
         val contentIntent = PendingIntent.getActivity(
             appContext,
-            noteId.toInt(),
+            ReminderScheduler.contentRequestCode(noteId),
             Intent(appContext, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_CLEAR_TOP or
@@ -256,7 +271,7 @@ class ReminderReceiver : BroadcastReceiver() {
         }
         val snoozePendingIntent = PendingIntent.getBroadcast(
             appContext,
-            (noteId.toInt() * 10) + 1,
+            ReminderScheduler.snoozeRequestCode(noteId),
             snoozeIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -270,7 +285,7 @@ class ReminderReceiver : BroadcastReceiver() {
         }
         val reschedulePendingIntent = PendingIntent.getActivity(
             appContext,
-            (noteId.toInt() * 10) + 2,
+            ReminderScheduler.rescheduleRequestCode(noteId),
             rescheduleIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )

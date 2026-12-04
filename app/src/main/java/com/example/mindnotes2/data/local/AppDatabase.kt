@@ -22,8 +22,6 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "mindnotes_database"
                 )
-                    // Автоматично перестворює таблиці при зміні схеми (додавання полів), запобігаючи крашу без ручних міграцій
-                    .fallbackToDestructiveMigration(dropAllTables = true)
                     .build()
                 INSTANCE = instance
                 instance

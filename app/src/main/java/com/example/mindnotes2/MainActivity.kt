@@ -2357,8 +2357,8 @@ fun NoteDetailScreen(
     var editedContent by remember(note.id) { mutableStateOf(TextFieldValue(toEditableChecklistContent(note.structuredContent))) }
     var editedPriority by remember(note.id) { mutableStateOf(note.priority) }
     var editedCategory by remember(note.id) { mutableStateOf(note.category) }
-    var editedHasReminder by remember(note.id) { mutableStateOf(note.hasReminder) }
-    var editedReminderDatetime by remember(note.id) { mutableStateOf(note.reminderDatetime) }
+    var editedHasReminder by remember(note.id, note.hasReminder) { mutableStateOf(note.hasReminder) }
+    var editedReminderDatetime by remember(note.id, note.reminderDatetime) { mutableStateOf(note.reminderDatetime) }
     var priorityMenuExpanded by remember { mutableStateOf(false) }
     var categoryMenuExpanded by remember { mutableStateOf(false) }
     var showReminderEditor by remember { mutableStateOf(false) }
@@ -2382,6 +2382,21 @@ fun NoteDetailScreen(
         priorityMenuExpanded = false
         categoryMenuExpanded = false
         showReminderEditor = false
+    }
+
+    // Синхронізуємо локальні поля, коли Room доставляє зовнішнє оновлення цієї
+    // нотатки (наприклад, ACTION_SNOOZE_10M змінює нагадування), щоб зміни
+    // відображалися одразу без закриття та повторного відкриття екрана.
+    LaunchedEffect(note.id, note.updatedAt, note.hasReminder, note.reminderDatetime) {
+        // Поля нагадування оновлюємо завжди, навіть під час редагування.
+        editedHasReminder = note.hasReminder
+        editedReminderDatetime = note.reminderDatetime
+        if (!isEditing) {
+            editedTitle = note.title
+            editedContent = TextFieldValue(toEditableChecklistContent(note.structuredContent))
+            editedPriority = note.priority
+            editedCategory = note.category
+        }
     }
 
     // У режимі редагування системний Back скасовує редагування, не закриваючи екран.
