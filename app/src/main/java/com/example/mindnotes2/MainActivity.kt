@@ -23,10 +23,9 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.items as staggeredItems
@@ -37,17 +36,21 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Create
 import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Info
-import androidx.compose.material.icons.filled.Label
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Place
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.ShoppingCart
@@ -130,15 +133,66 @@ enum class AppTab {
     ALL_NOTES
 }
 
-fun categoryIcon(category: String): ImageVector = when (category) {
-    "Навчання" -> Icons.Default.Star
-    "Робота" -> Icons.Default.Home
-    "Покупки" -> Icons.Default.ShoppingCart
-    "Особисте" -> Icons.Default.Person
-    "Плани" -> Icons.Default.DateRange
-    "Здоров'я" -> Icons.Default.Favorite
-    "Без категорії" -> Icons.Default.Info
-    else -> Icons.Default.Label
+/** A user-created category with a chosen icon key from [CategoryIconPalette]. */
+data class CustomCategory(
+    val name: String,
+    val iconKey: String = CategoryIconPalette.DEFAULT_ICON
+)
+
+/**
+ * Fixed palette limited to icons available in material-icons-core.
+ * Keys are persisted; vectors are resolved at render time.
+ */
+object CategoryIconPalette {
+    const val DEFAULT_ICON = "Star"
+
+    val iconKeys = listOf(
+        "Star", "Favorite", "Home", "Build", "ShoppingCart", "DateRange",
+        "Place", "Person", "CheckCircle", "Create", "Notifications", "Face"
+    )
+
+    fun iconFor(key: String): ImageVector = when (key) {
+        "Favorite" -> Icons.Default.Favorite
+        "Home" -> Icons.Default.Home
+        "Build" -> Icons.Default.Build
+        "ShoppingCart" -> Icons.Default.ShoppingCart
+        "DateRange" -> Icons.Default.DateRange
+        "Place" -> Icons.Default.Place
+        "Person" -> Icons.Default.Person
+        "CheckCircle" -> Icons.Default.CheckCircle
+        "Create" -> Icons.Default.Create
+        "Notifications" -> Icons.Default.Notifications
+        "Face" -> Icons.Default.Face
+        else -> Icons.Default.Star
+    }
+
+    // Snapshot-backed registry so the context-free categoryIcon(...) can resolve custom
+    // icons across every screen and stay in sync when an icon is edited.
+    private val customIconKeys = mutableStateMapOf<String, String>()
+
+    fun sync(categories: List<CustomCategory>) {
+        customIconKeys.clear()
+        categories.forEach { category ->
+            customIconKeys[category.name] = category.iconKey
+        }
+    }
+
+    fun iconForCategory(category: String): ImageVector? =
+        customIconKeys[category]?.let { key -> iconFor(key) }
+}
+
+fun categoryIcon(category: String): ImageVector {
+    CategoryIconPalette.iconForCategory(category)?.let { return it }
+    return when (category) {
+        "Навчання" -> Icons.Default.Star
+        "Робота" -> Icons.Default.Home
+        "Покупки" -> Icons.Default.ShoppingCart
+        "Особисте" -> Icons.Default.Person
+        "Плани" -> Icons.Default.DateRange
+        "Здоров'я" -> Icons.Default.Favorite
+        "Без категорії" -> Icons.Default.Info
+        else -> Icons.Default.Star
+    }
 }
 
 /**
@@ -153,23 +207,46 @@ object CustomCategoryStore {
         "Усі", "Навчання", "Робота", "Покупки", "Особисте", "Плани", "Здоров'я", "Без категорії"
     )
 
-    fun load(context: Context): List<String> {
+    fun load(context: Context): List<CustomCategory> {
         val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_CUSTOM_CATEGORIES, null)
             ?: return emptyList()
         return try {
             val array = JSONArray(raw)
             (0 until array.length()).mapNotNull { index ->
-                array.optString(index).trim().takeIf { it.isNotEmpty() }
+                when (val item = array.opt(index)) {
+                    is JSONObject -> {
+                        val name = item.optString("name").trim()
+                        if (name.isEmpty()) {
+                            null
+                        } else {
+                            val iconKey = item.optString("icon")
+                                .takeIf { it.isNotBlank() }
+                                ?: CategoryIconPalette.DEFAULT_ICON
+                            CustomCategory(name, iconKey)
+                        }
+                    }
+                    is String -> item.trim()
+                        .takeIf { it.isNotEmpty() }
+                        ?.let { CustomCategory(it, CategoryIconPalette.DEFAULT_ICON) }
+                    else -> null
+                }
             }
         } catch (_: Exception) {
             emptyList()
         }
     }
 
-    private fun save(context: Context, categories: List<String>) {
+    private fun save(context: Context, categories: List<CustomCategory>) {
         val array = JSONArray()
-        categories.forEach { array.put(it) }
+        categories.forEach { category ->
+            array.put(
+                JSONObject().apply {
+                    put("name", category.name)
+                    put("icon", category.iconKey)
+                }
+            )
+        }
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_CUSTOM_CATEGORIES, array.toString())
@@ -181,31 +258,42 @@ object CustomCategoryStore {
         if (normalized.isEmpty()) return true
         if (builtInCategories.any { it.lowercase(Locale.getDefault()) == normalized }) return true
         return load(context).any { existing ->
-            existing.lowercase(Locale.getDefault()) == normalized &&
-                !existing.equals(exclude, ignoreCase = true)
+            existing.name.lowercase(Locale.getDefault()) == normalized &&
+                !existing.name.equals(exclude, ignoreCase = true)
         }
     }
 
     /** Returns the updated list, or null when the name is empty/duplicate. */
-    fun add(context: Context, name: String): List<String>? {
+    fun add(context: Context, name: String, iconKey: String): List<CustomCategory>? {
         val trimmed = name.trim()
         if (trimmed.isEmpty() || isDuplicate(context, trimmed)) return null
-        val updated = load(context) + trimmed
+        val updated = load(context) + CustomCategory(trimmed, iconKey)
         save(context, updated)
         return updated
     }
 
     /** Returns the updated list, or null when the new name is empty/duplicate. */
-    fun rename(context: Context, oldName: String, newName: String): List<String>? {
+    fun rename(
+        context: Context,
+        oldName: String,
+        newName: String,
+        iconKey: String
+    ): List<CustomCategory>? {
         val trimmed = newName.trim()
         if (trimmed.isEmpty() || isDuplicate(context, trimmed, exclude = oldName)) return null
-        val updated = load(context).map { if (it == oldName) trimmed else it }
+        val updated = load(context).map { existing ->
+            if (existing.name == oldName) {
+                CustomCategory(trimmed, iconKey)
+            } else {
+                existing
+            }
+        }
         save(context, updated)
         return updated
     }
 
-    fun delete(context: Context, name: String): List<String> {
-        val updated = load(context).filterNot { it == name }
+    fun delete(context: Context, name: String): List<CustomCategory> {
+        val updated = load(context).filterNot { it.name == name }
         save(context, updated)
         return updated
     }
@@ -446,7 +534,11 @@ fun MainScreen(
     val view = LocalView.current
     val database = remember { AppDatabase.getInstance(context) }
     val savedNotes by database.noteDao().getAllNotes().collectAsState(initial = emptyList())
-    var customCategories by remember { mutableStateOf(CustomCategoryStore.load(context)) }
+    var customCategories by remember {
+        val loaded = CustomCategoryStore.load(context)
+        CategoryIconPalette.sync(loaded)
+        mutableStateOf(loaded)
+    }
 
     var showExactAlarmDialog by remember { mutableStateOf(false) }
 
@@ -571,13 +663,13 @@ fun MainScreen(
         uiState = UiState.Loading
         scope.launch {
             try {
-                val result = callBackendApi(trimmed, customCategories)
+                val result = callBackendApi(trimmed, customCategories.map { it.name })
                 uiState = UiState.Success(result, trimmed)
                 showAppSnackbar("Нотатку успішно опрацьовано бекендом!")
             } catch (e: Exception) {
                 // Мережа, cold start Render або помилка сервера: аналізуємо локально,
                 // щоб замість екрана помилки відкрити звичайний прев'ю-екран.
-                val fallbackResult = LocalNoteAnalyzer.analyze(trimmed, customCategories)
+                val fallbackResult = LocalNoteAnalyzer.analyze(trimmed, customCategories.map { it.name })
                 uiState = UiState.Success(fallbackResult, trimmed)
                 showAppSnackbar("Сервер недоступний — нотатку оброблено локально")
             }
@@ -763,7 +855,7 @@ fun MainScreen(
 
                 // 2. Виконання мережевого запиту до backend
                 val queryText = if (note.rawText.isNotBlank()) note.rawText else note.structuredContent
-                val result = callBackendApi(queryText, customCategories)
+                val result = callBackendApi(queryText, customCategories.map { it.name })
 
                 // 3. Стан "Готово": прив'язка результату та збереження в історію
                 val completedNote = sendingNote.copy(
@@ -892,6 +984,7 @@ fun MainScreen(
                 autoOpenReschedule = autoOpenReschedule,
                 onAutoOpenRescheduleHandled = { autoOpenReschedule = false },
                 onShowMessage = { showAppSnackbar(it) },
+                customCategories = customCategories,
                 modifier = Modifier
                     .padding(paddingValues)
                     .consumeWindowInsets(paddingValues)
@@ -904,7 +997,10 @@ fun MainScreen(
                 onNoteClick = { selectedNote = it },
                 onBatchDelete = { deleteNotes(it) },
                 customCategories = customCategories,
-                onCustomCategoriesChange = { customCategories = it },
+                onCustomCategoriesChange = {
+                    customCategories = it
+                    CategoryIconPalette.sync(it)
+                },
                 onRenameCategoryInNotes = { oldName, newName ->
                     scope.launch(Dispatchers.IO) {
                         database.noteDao().updateCategoryName(oldName, newName)
@@ -1053,7 +1149,19 @@ fun MainScreen(
                                         )
                                     }
                                 }
-                                Text("🏷 Категорія: ${state.data.category}", color = MaterialTheme.colorScheme.primary)
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = categoryIcon(state.data.category),
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "Категорія: ${state.data.category}",
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
                                 val (priorityLabel, priorityColor) = when (state.data.priority) {
                                     "HIGH" -> "⚡ Високий" to Color(0xFFD32F2F)
                                     "LOW" -> "☕ Низький" to Color(0xFF388E3C)
@@ -1321,6 +1429,59 @@ fun MainScreen(
     }
 }
 
+@Composable
+private fun CategoryIconPicker(
+    selectedKey: String,
+    onSelect: (String) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Оберіть значок", style = MaterialTheme.typography.labelMedium)
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            CategoryIconPalette.iconKeys.chunked(6).forEach { rowKeys ->
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    rowKeys.forEach { key ->
+                        val isSelected = key == selectedKey
+                        Surface(
+                            onClick = { onSelect(key) },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (isSelected) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant
+                            },
+                            contentColor = if (isSelected) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            border = if (isSelected) {
+                                BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+                            } else {
+                                BorderStroke(
+                                    1.dp,
+                                    MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+                                )
+                            },
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = CategoryIconPalette.iconFor(key),
+                                    contentDescription = key,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun AllNotesScreen(
@@ -1329,8 +1490,8 @@ fun AllNotesScreen(
     onSelectionChange: (Set<Long>) -> Unit,
     onNoteClick: (NoteEntity) -> Unit,
     onBatchDelete: (Set<Long>) -> Unit,
-    customCategories: List<String> = emptyList(),
-    onCustomCategoriesChange: (List<String>) -> Unit = {},
+    customCategories: List<CustomCategory> = emptyList(),
+    onCustomCategoriesChange: (List<CustomCategory>) -> Unit = {},
     onRenameCategoryInNotes: (oldName: String, newName: String) -> Unit = { _, _ -> },
     onDeleteCategoryInNotes: (categoryName: String, fallback: String) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
@@ -1353,7 +1514,11 @@ fun AllNotesScreen(
     var categoryNameInput by remember { mutableStateOf("") }
     var categoryError by remember { mutableStateOf<String?>(null) }
     var categoryBeingEdited by remember { mutableStateOf<String?>(null) }
+    var selectedCategoryIcon by remember {
+        mutableStateOf(CategoryIconPalette.DEFAULT_ICON)
+    }
     var allChipWidthPx by remember { mutableIntStateOf(0) }
+    val categoriesScrollState = rememberScrollState()
     val allChipWidthDp = if (allChipWidthPx > 0) {
         with(density) { allChipWidthPx.toDp() }
     } else {
@@ -1441,48 +1606,52 @@ fun AllNotesScreen(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            LazyRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth()
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(categoriesScrollState),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(categories) { category ->
-                    FilterChip(
-                        selected = selectedCategory == category,
-                        onClick = { selectedCategory = category },
-                        leadingIcon = if (category != "Усі") {
-                            {
-                                Icon(
-                                    imageVector = categoryIcon(category),
-                                    contentDescription = null,
-                                    modifier = Modifier.size(FilterChipDefaults.IconSize)
-                                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    categories.forEach { category ->
+                        FilterChip(
+                            selected = selectedCategory == category,
+                            onClick = { selectedCategory = category },
+                            leadingIcon = if (category != "Усі") {
+                                {
+                                    Icon(
+                                        imageVector = categoryIcon(category),
+                                        contentDescription = null,
+                                        modifier = Modifier.size(FilterChipDefaults.IconSize)
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            label = { Text(category) },
+                            modifier = if (category == "Усі") {
+                                Modifier.onGloballyPositioned { coordinates ->
+                                    allChipWidthPx = coordinates.size.width
+                                }
+                            } else {
+                                Modifier
                             }
-                        } else {
-                            null
-                        },
-                        label = { Text(category) },
-                        modifier = if (category == "Усі") {
-                            Modifier.onGloballyPositioned { coordinates ->
-                                allChipWidthPx = coordinates.size.width
-                            }
-                        } else {
-                            Modifier
-                        }
-                    )
+                        )
+                    }
                 }
-            }
 
-            Spacer(modifier = Modifier.height(8.dp))
-
-            LazyRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                item {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Surface(
                         onClick = {
                             categoryNameInput = ""
                             categoryError = null
+                            selectedCategoryIcon = CategoryIconPalette.DEFAULT_ICON
                             showAddCategoryDialog = true
                         },
                         shape = FilterChipDefaults.shape,
@@ -1491,7 +1660,7 @@ fun AllNotesScreen(
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                         modifier = Modifier
                             .width(allChipWidthDp)
-                            .height(FilterChipDefaults.Height)
+                            .height(32.dp)
                     ) {
                         Box(
                             modifier = Modifier.fillMaxSize(),
@@ -1504,90 +1673,93 @@ fun AllNotesScreen(
                             )
                         }
                     }
-                }
-                items(customCategories) { category ->
-                    val isSelected = selectedCategory == category
-                    Box {
-                        Surface(
-                            shape = FilterChipDefaults.shape,
-                            color = if (isSelected) {
-                                MaterialTheme.colorScheme.secondaryContainer
-                            } else {
-                                Color.Transparent
-                            },
-                            contentColor = if (isSelected) {
-                                MaterialTheme.colorScheme.onSecondaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            border = if (isSelected) {
-                                null
-                            } else {
-                                BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
-                            },
-                            modifier = Modifier
-                                .height(FilterChipDefaults.Height)
-                                .combinedClickable(
-                                    onClick = { selectedCategory = category },
-                                    onLongClick = {
-                                        view.performHapticFeedback(
-                                            HapticFeedbackConstants.LONG_PRESS
+
+                    customCategories.forEach { category ->
+                        val categoryName = category.name
+                        val isSelected = selectedCategory == categoryName
+                        Box {
+                            Surface(
+                                shape = FilterChipDefaults.shape,
+                                color = if (isSelected) {
+                                    MaterialTheme.colorScheme.secondaryContainer
+                                } else {
+                                    Color.Transparent
+                                },
+                                contentColor = if (isSelected) {
+                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                border = if (isSelected) {
+                                    null
+                                } else {
+                                    BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                                },
+                                modifier = Modifier
+                                    .height(FilterChipDefaults.Height)
+                                    .combinedClickable(
+                                        onClick = { selectedCategory = categoryName },
+                                        onLongClick = {
+                                            view.performHapticFeedback(
+                                                HapticFeedbackConstants.LONG_PRESS
+                                            )
+                                            categoryMenuName = categoryName
+                                        }
+                                    )
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = CategoryIconPalette.iconFor(category.iconKey),
+                                        contentDescription = null,
+                                        modifier = Modifier.size(FilterChipDefaults.IconSize)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = categoryName,
+                                        style = MaterialTheme.typography.labelLarge
+                                    )
+                                }
+                            }
+                            DropdownMenu(
+                                expanded = categoryMenuName == categoryName,
+                                onDismissRequest = { categoryMenuName = null }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Редагувати") },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.Edit,
+                                            contentDescription = null
                                         )
-                                        categoryMenuName = category
+                                    },
+                                    onClick = {
+                                        categoryBeingEdited = categoryName
+                                        categoryNameInput = categoryName
+                                        selectedCategoryIcon = category.iconKey
+                                        categoryError = null
+                                        categoryMenuName = null
+                                        showRenameCategoryDialog = true
                                     }
                                 )
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Label,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(FilterChipDefaults.IconSize)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = category,
-                                    style = MaterialTheme.typography.labelLarge
+                                DropdownMenuItem(
+                                    text = { Text("Видалити") },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.Delete,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.error
+                                        )
+                                    },
+                                    onClick = {
+                                        categoryBeingEdited = categoryName
+                                        categoryMenuName = null
+                                        showDeleteCategoryDialog = true
+                                    }
                                 )
                             }
-                        }
-                        DropdownMenu(
-                            expanded = categoryMenuName == category,
-                            onDismissRequest = { categoryMenuName = null }
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("Редагувати") },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Default.Edit,
-                                        contentDescription = null
-                                    )
-                                },
-                                onClick = {
-                                    categoryBeingEdited = category
-                                    categoryNameInput = category
-                                    categoryError = null
-                                    categoryMenuName = null
-                                    showRenameCategoryDialog = true
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Видалити") },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Default.Delete,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.error
-                                    )
-                                },
-                                onClick = {
-                                    categoryBeingEdited = category
-                                    categoryMenuName = null
-                                    showDeleteCategoryDialog = true
-                                }
-                            )
                         }
                     }
                 }
@@ -1685,6 +1857,11 @@ fun AllNotesScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    CategoryIconPicker(
+                        selectedKey = selectedCategoryIcon,
+                        onSelect = { selectedCategoryIcon = it }
+                    )
                     categoryError?.let { error ->
                         Text(
                             text = error,
@@ -1703,7 +1880,7 @@ fun AllNotesScreen(
                             CustomCategoryStore.isDuplicate(context, name) ->
                                 categoryError = "Така категорія вже існує"
                             else -> {
-                                CustomCategoryStore.add(context, name)
+                                CustomCategoryStore.add(context, name, selectedCategoryIcon)
                                     ?.let(onCustomCategoriesChange)
                                 showAddCategoryDialog = false
                                 categoryNameInput = ""
@@ -1749,6 +1926,11 @@ fun AllNotesScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    CategoryIconPicker(
+                        selectedKey = selectedCategoryIcon,
+                        onSelect = { selectedCategoryIcon = it }
+                    )
                     categoryError?.let { error ->
                         Text(
                             text = error,
@@ -1768,7 +1950,12 @@ fun AllNotesScreen(
                             CustomCategoryStore.isDuplicate(context, name, exclude = oldName) ->
                                 categoryError = "Така категорія вже існує"
                             else -> {
-                                CustomCategoryStore.rename(context, oldName, name)?.let { updated ->
+                                CustomCategoryStore.rename(
+                                    context,
+                                    oldName,
+                                    name,
+                                    selectedCategoryIcon
+                                )?.let { updated ->
                                     onCustomCategoriesChange(updated)
                                     if (selectedCategory == oldName) {
                                         selectedCategory = name
@@ -2033,7 +2220,20 @@ fun NoteQueueCard(
                 Column {
                     if (isCompleted) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("🏷 ${note.category}", color = MaterialTheme.colorScheme.secondary, fontSize = 12.sp)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = categoryIcon(note.category),
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.secondary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = note.category,
+                                    color = MaterialTheme.colorScheme.secondary,
+                                    fontSize = 12.sp
+                                )
+                            }
                             val (badgeText, badgeColor) = when (note.priority) {
                                 "HIGH" -> "⚡ Високий" to Color(0xFFD32F2F)
                                 "LOW" -> "☕ Низький" to Color(0xFF388E3C)
@@ -2148,6 +2348,7 @@ fun NoteDetailScreen(
     autoOpenReschedule: Boolean = false,
     onAutoOpenRescheduleHandled: () -> Unit = {},
     onShowMessage: (String) -> Unit = {},
+    customCategories: List<CustomCategory> = emptyList(),
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -2196,6 +2397,19 @@ fun NoteDetailScreen(
 
     val dateFormat = remember { SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault()) }
     val formattedDate = remember(note.createdAt) { dateFormat.format(Date(note.createdAt)) }
+    val categoryOptions = remember(customCategories) {
+        buildList {
+            CustomCategoryStore.builtInCategories
+                .filterNot { it == "Усі" }
+                .forEach { add(it) }
+            customCategories.forEach { custom ->
+                val name = custom.name.trim()
+                if (name.isNotEmpty() && none { it.equals(name, ignoreCase = true) }) {
+                    add(name)
+                }
+            }
+        }
+    }
 
     Column(
         modifier = modifier
@@ -2293,15 +2507,7 @@ fun NoteDetailScreen(
                         expanded = isEditing && categoryMenuExpanded,
                         onDismissRequest = { categoryMenuExpanded = false }
                     ) {
-                        listOf(
-                            "Навчання",
-                            "Робота",
-                            "Покупки",
-                            "Особисте",
-                            "Плани",
-                            "Здоров'я",
-                            "Без категорії"
-                        ).forEach { category ->
+                        categoryOptions.forEach { category ->
                             DropdownMenuItem(
                                 text = { Text(category) },
                                 onClick = {
