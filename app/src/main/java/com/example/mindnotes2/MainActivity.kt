@@ -3,6 +3,7 @@ package com.example.mindnotes2
 import android.Manifest
 import android.app.AlarmManager
 import android.app.DatePickerDialog
+import android.app.NotificationManager
 import android.app.TimePickerDialog
 import android.content.Context
 import android.content.Intent
@@ -11,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.HapticFeedbackConstants
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -21,6 +23,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -41,6 +44,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Label
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Person
@@ -54,7 +58,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
@@ -62,6 +68,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
@@ -77,6 +84,7 @@ import com.example.mindnotes2.data.local.NoteStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -129,7 +137,78 @@ fun categoryIcon(category: String): ImageVector = when (category) {
     "Особисте" -> Icons.Default.Person
     "Плани" -> Icons.Default.DateRange
     "Здоров'я" -> Icons.Default.Favorite
-    else -> Icons.Default.Info
+    "Без категорії" -> Icons.Default.Info
+    else -> Icons.Default.Label
+}
+
+/**
+ * Persists user-created ("теми") categories in SharedPreferences instead of Room,
+ * so adding them never requires a schema migration that could wipe existing notes.
+ */
+object CustomCategoryStore {
+    private const val PREFS_NAME = "mindnotes_prefs"
+    private const val KEY_CUSTOM_CATEGORIES = "custom_categories"
+
+    val builtInCategories = listOf(
+        "Усі", "Навчання", "Робота", "Покупки", "Особисте", "Плани", "Здоров'я", "Без категорії"
+    )
+
+    fun load(context: Context): List<String> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_CUSTOM_CATEGORIES, null)
+            ?: return emptyList()
+        return try {
+            val array = JSONArray(raw)
+            (0 until array.length()).mapNotNull { index ->
+                array.optString(index).trim().takeIf { it.isNotEmpty() }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun save(context: Context, categories: List<String>) {
+        val array = JSONArray()
+        categories.forEach { array.put(it) }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_CUSTOM_CATEGORIES, array.toString())
+            .apply()
+    }
+
+    fun isDuplicate(context: Context, name: String, exclude: String? = null): Boolean {
+        val normalized = name.trim().lowercase(Locale.getDefault())
+        if (normalized.isEmpty()) return true
+        if (builtInCategories.any { it.lowercase(Locale.getDefault()) == normalized }) return true
+        return load(context).any { existing ->
+            existing.lowercase(Locale.getDefault()) == normalized &&
+                !existing.equals(exclude, ignoreCase = true)
+        }
+    }
+
+    /** Returns the updated list, or null when the name is empty/duplicate. */
+    fun add(context: Context, name: String): List<String>? {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty() || isDuplicate(context, trimmed)) return null
+        val updated = load(context) + trimmed
+        save(context, updated)
+        return updated
+    }
+
+    /** Returns the updated list, or null when the new name is empty/duplicate. */
+    fun rename(context: Context, oldName: String, newName: String): List<String>? {
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty() || isDuplicate(context, trimmed, exclude = oldName)) return null
+        val updated = load(context).map { if (it == oldName) trimmed else it }
+        save(context, updated)
+        return updated
+    }
+
+    fun delete(context: Context, name: String): List<String> {
+        val updated = load(context).filterNot { it == name }
+        save(context, updated)
+        return updated
+    }
 }
 
 /**
@@ -181,42 +260,41 @@ fun continueChecklistOnEnter(
     oldValue: TextFieldValue,
     newValue: TextFieldValue
 ): TextFieldValue {
-    val oldText = oldValue.text
     val newText = newValue.text
-    if (newText.length != oldText.length + 1) return newValue
+    val newCursor = newValue.selection.end
+    if (newText.length <= oldValue.text.length || newCursor <= 0) return newValue
+    if (newText[newCursor - 1] != '\n') return newValue
 
-    // Locate the single inserted character by comparing the two texts.
-    var insertIndex = 0
-    val minLength = minOf(oldText.length, newText.length)
-    while (insertIndex < minLength && oldText[insertIndex] == newText[insertIndex]) {
-        insertIndex++
-    }
-    if (insertIndex >= newText.length || newText[insertIndex] != '\n') return newValue
-    if (oldText != newText.removeRange(insertIndex, insertIndex + 1)) return newValue
-
-    val lineStart = if (insertIndex == 0) 0 else oldText.lastIndexOf('\n', insertIndex - 1) + 1
-    val line = oldText.substring(lineStart, insertIndex)
+    // Extract the line that ends with the just-inserted newline.
+    val lineEnd = newCursor - 1
+    val lineStart = if (lineEnd == 0) 0 else newText.lastIndexOf('\n', lineEnd - 1) + 1
+    val line = newText.substring(lineStart, lineEnd)
     val leadingWhitespace = line.takeWhile { it == ' ' || it == '\t' }
     val trimmedLine = line.substring(leadingWhitespace.length)
-    val prefix = checklistItemPrefixes.firstOrNull { trimmedLine.startsWith(it) } ?: return newValue
-    val itemText = trimmedLine.substring(prefix.length)
+
+    val prefix = checklistItemPrefixes.firstOrNull { trimmedLine.startsWith(it) }
+    if (prefix == null && trimmedLine != "--") return newValue
+
+    val itemText = if (prefix != null) trimmedLine.substring(prefix.length) else ""
 
     if (itemText.isBlank()) {
         // Enter on an empty checkbox removes the prefix and exits the list.
         val updatedText = newText.substring(0, lineStart) +
             leadingWhitespace +
-            newText.substring(insertIndex)
+            newText.substring(lineEnd)
         val cursor = lineStart + leadingWhitespace.length
         return TextFieldValue(text = updatedText, selection = TextRange(cursor))
     }
 
     // Continue the list with a fresh unchecked item and place the cursor after its prefix.
     val insertedPrefix = "-- "
-    val updatedText = newText.substring(0, insertIndex + 1) +
+    val updatedText = newText.substring(0, newCursor) +
         insertedPrefix +
-        newText.substring(insertIndex + 1)
-    val cursor = insertIndex + 1 + insertedPrefix.length
-    return TextFieldValue(text = updatedText, selection = TextRange(cursor))
+        newText.substring(newCursor)
+    return TextFieldValue(
+        text = updatedText,
+        selection = TextRange(newCursor + insertedPrefix.length)
+    )
 }
 
 @Composable
@@ -315,6 +393,7 @@ fun ReminderEditDialog(
 
 class MainActivity : ComponentActivity() {
     private val pendingOpenNoteId = mutableLongStateOf(-1L)
+    private val pendingRescheduleNoteId = mutableLongStateOf(-1L)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -324,6 +403,9 @@ class MainActivity : ComponentActivity() {
         val id = intent?.getLongExtra(ReminderScheduler.EXTRA_OPEN_NOTE_ID, -1L) ?: -1L
         if (id != -1L) {
             pendingOpenNoteId.longValue = id
+            if (intent?.getBooleanExtra(ReminderScheduler.EXTRA_OPEN_RESCHEDULE_DIALOG, false) == true) {
+                pendingRescheduleNoteId.longValue = id
+            }
         }
 
         setContent {
@@ -332,7 +414,10 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    MainScreen(pendingOpenNoteId = pendingOpenNoteId)
+                    MainScreen(
+                        pendingOpenNoteId = pendingOpenNoteId,
+                        pendingRescheduleNoteId = pendingRescheduleNoteId
+                    )
                 }
             }
         }
@@ -345,17 +430,23 @@ class MainActivity : ComponentActivity() {
         val id = intent.getLongExtra(ReminderScheduler.EXTRA_OPEN_NOTE_ID, -1L)
         if (id != -1L) {
             pendingOpenNoteId.longValue = id
+            if (intent.getBooleanExtra(ReminderScheduler.EXTRA_OPEN_RESCHEDULE_DIALOG, false)) {
+                pendingRescheduleNoteId.longValue = id
+            }
         }
     }
 }
 
 @Composable
 fun MainScreen(
-    pendingOpenNoteId: MutableLongState = mutableLongStateOf(-1L)
+    pendingOpenNoteId: MutableLongState = mutableLongStateOf(-1L),
+    pendingRescheduleNoteId: MutableLongState = mutableLongStateOf(-1L)
 ) {
     val context = LocalContext.current
+    val view = LocalView.current
     val database = remember { AppDatabase.getInstance(context) }
     val savedNotes by database.noteDao().getAllNotes().collectAsState(initial = emptyList())
+    var customCategories by remember { mutableStateOf(CustomCategoryStore.load(context)) }
 
     var showExactAlarmDialog by remember { mutableStateOf(false) }
 
@@ -391,7 +482,7 @@ fun MainScreen(
         requestReminderPermissionsIfNeeded()
     }
 
-    var inputText by remember { mutableStateOf("") }
+    var inputText by remember { mutableStateOf(TextFieldValue("")) }
     var uiState by remember { mutableStateOf<UiState>(UiState.Idle) }
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -404,6 +495,7 @@ fun MainScreen(
     val isImeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
     // Відкриваємо нотатку з push-сповіщення (холодний старт або вже запущений застосунок).
+    var autoOpenReschedule by remember { mutableStateOf(false) }
     val noteIdToOpen = pendingOpenNoteId.longValue
     LaunchedEffect(noteIdToOpen, savedNotes) {
         if (noteIdToOpen == -1L) return@LaunchedEffect
@@ -411,7 +503,18 @@ fun MainScreen(
 
         selectedNoteIds = emptySet()
         selectedNote = targetNote
+
+        val openReschedule = pendingRescheduleNoteId.longValue == targetNote.id
+        if (openReschedule) {
+            val notificationManager =
+                context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            notificationManager.cancel(targetNote.id.toInt())
+        }
+        autoOpenReschedule = openReschedule
+
         (context as? ComponentActivity)?.intent?.removeExtra(ReminderScheduler.EXTRA_OPEN_NOTE_ID)
+        (context as? ComponentActivity)?.intent?.removeExtra(ReminderScheduler.EXTRA_OPEN_RESCHEDULE_DIALOG)
+        pendingRescheduleNoteId.longValue = -1L
         pendingOpenNoteId.longValue = -1L
     }
 
@@ -456,7 +559,7 @@ fun MainScreen(
      * Відправка запиту в режимі реального часу (онлайн).
      */
     fun sendOnlineRequest() {
-        val trimmed = inputText.trim()
+        val trimmed = inputText.text.trim()
         if (trimmed.length < 3) {
             uiState = UiState.Error("Введіть щонайменше 3 символи", trimmed)
             return
@@ -468,13 +571,13 @@ fun MainScreen(
         uiState = UiState.Loading
         scope.launch {
             try {
-                val result = callBackendApi(trimmed)
+                val result = callBackendApi(trimmed, customCategories)
                 uiState = UiState.Success(result, trimmed)
                 showAppSnackbar("Нотатку успішно опрацьовано бекендом!")
             } catch (e: Exception) {
                 // Мережа, cold start Render або помилка сервера: аналізуємо локально,
                 // щоб замість екрана помилки відкрити звичайний прев'ю-екран.
-                val fallbackResult = LocalNoteAnalyzer.analyze(trimmed)
+                val fallbackResult = LocalNoteAnalyzer.analyze(trimmed, customCategories)
                 uiState = UiState.Success(fallbackResult, trimmed)
                 showAppSnackbar("Сервер недоступний — нотатку оброблено локально")
             }
@@ -485,7 +588,7 @@ fun MainScreen(
      * Сценарій 1: Зберегти запит локально в чергу (офлайн/відкладено) у статусі "Очікує".
      */
     fun saveDraftToQueue(customText: String? = null) {
-        val textToSave = (customText ?: inputText).trim()
+        val textToSave = (customText ?: inputText.text).trim()
         if (textToSave.length < 3) {
             uiState = UiState.Error("Введіть щонайменше 3 символи", textToSave)
             return
@@ -502,9 +605,71 @@ fun MainScreen(
             database.noteDao().insert(pendingEntity)
             withContext(Dispatchers.Main) {
                 if (customText == null) {
-                    inputText = ""
+                    inputText = TextFieldValue("")
                 }
                 uiState = UiState.Idle
+            }
+        }
+    }
+
+    /**
+     * Сценарій: зберегти нотатку напряму без AI-аналізу у статусі "Готово".
+     */
+    fun saveNoteWithoutAnalysis() {
+        val trimmed = inputText.text.trim()
+        if (trimmed.length < 3) {
+            uiState = UiState.Error("Введіть щонайменше 3 символи", trimmed)
+            return
+        }
+
+        focusManager.clearFocus()
+        keyboardController?.hide()
+
+        scope.launch(Dispatchers.IO) {
+            val firstLine = trimmed.lineSequence()
+                .map { it.trim() }
+                .firstOrNull { it.isNotBlank() }
+                .orEmpty()
+            val cleanFirstLine = firstLine
+                .removePrefix("-- ")
+                .removePrefix("- [ ] ")
+                .removePrefix("- [x] ")
+                .removePrefix("- [X] ")
+                .trim()
+            val title = cleanFirstLine
+                .split(Regex("\\s+"))
+                .filter { it.isNotBlank() }
+                .take(5)
+                .joinToString(" ")
+                .ifBlank { "Без назви" }
+                .take(40)
+            val isChecklist = trimmed.lines().any { line ->
+                line.startsWith("-- ") ||
+                    line.startsWith("- [ ] ") ||
+                    line.startsWith("- [x] ") ||
+                    line.startsWith("- [X] ")
+            }
+
+            val entity = NoteEntity(
+                rawText = trimmed,
+                status = NoteStatus.COMPLETED,
+                title = title,
+                category = "Без категорії",
+                priority = "MEDIUM",
+                formatType = if (isChecklist) "CHECKLIST" else "TEXT",
+                structuredContent = trimmed,
+                hasReminder = false,
+                reminderDatetime = null,
+                reasoning = "",
+                createdAt = System.currentTimeMillis(),
+                updatedAt = null
+            )
+            database.noteDao().insert(entity)
+
+            withContext(Dispatchers.Main) {
+                inputText = TextFieldValue("")
+                uiState = UiState.Idle
+                showAppSnackbar("Нотатку збережено")
             }
         }
     }
@@ -542,7 +707,7 @@ fun MainScreen(
                     requestReminderPermissionsIfNeeded()
                 }
                 uiState = UiState.Idle
-                inputText = ""
+                inputText = TextFieldValue("")
             }
         }
     }
@@ -568,7 +733,7 @@ fun MainScreen(
                 if (entity.hasReminder && !reminderDatetime.isNullOrBlank()) {
                     requestReminderPermissionsIfNeeded()
                 }
-                inputText = ""
+                inputText = TextFieldValue("")
                 uiState = UiState.Idle
                 selectedNote = null
             }
@@ -598,7 +763,7 @@ fun MainScreen(
 
                 // 2. Виконання мережевого запиту до backend
                 val queryText = if (note.rawText.isNotBlank()) note.rawText else note.structuredContent
-                val result = callBackendApi(queryText)
+                val result = callBackendApi(queryText, customCategories)
 
                 // 3. Стан "Готово": прив'язка результату та збереження в історію
                 val completedNote = sendingNote.copy(
@@ -675,7 +840,9 @@ fun MainScreen(
     fun updateNote(note: NoteEntity) {
         scope.launch(Dispatchers.IO) {
             database.noteDao().update(note)
-            selectedNote = note
+            withContext(Dispatchers.Main) {
+                selectedNote = note
+            }
         }
     }
 
@@ -687,6 +854,9 @@ fun MainScreen(
                     NavigationBarItem(
                         selected = currentTab == AppTab.CREATE_NOTE,
                         onClick = {
+                            if (currentTab != AppTab.CREATE_NOTE) {
+                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            }
                             currentTab = AppTab.CREATE_NOTE
                             focusInputTrigger++
                         },
@@ -695,7 +865,12 @@ fun MainScreen(
                     )
                     NavigationBarItem(
                         selected = currentTab == AppTab.ALL_NOTES,
-                        onClick = { currentTab = AppTab.ALL_NOTES },
+                        onClick = {
+                            if (currentTab != AppTab.ALL_NOTES) {
+                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            }
+                            currentTab = AppTab.ALL_NOTES
+                        },
                         icon = { Icon(Icons.Default.List, contentDescription = "Усі нотатки") },
                         label = { Text("Усі нотатки") }
                     )
@@ -714,6 +889,9 @@ fun MainScreen(
                 onSend = { processQueueItem(it) },
                 initialEditMode = currentNote.id == 0L,
                 onSaveDraft = { saveDraftFromPreview(it) },
+                autoOpenReschedule = autoOpenReschedule,
+                onAutoOpenRescheduleHandled = { autoOpenReschedule = false },
+                onShowMessage = { showAppSnackbar(it) },
                 modifier = Modifier
                     .padding(paddingValues)
                     .consumeWindowInsets(paddingValues)
@@ -725,6 +903,18 @@ fun MainScreen(
                 onSelectionChange = { selectedNoteIds = it },
                 onNoteClick = { selectedNote = it },
                 onBatchDelete = { deleteNotes(it) },
+                customCategories = customCategories,
+                onCustomCategoriesChange = { customCategories = it },
+                onRenameCategoryInNotes = { oldName, newName ->
+                    scope.launch(Dispatchers.IO) {
+                        database.noteDao().updateCategoryName(oldName, newName)
+                    }
+                },
+                onDeleteCategoryInNotes = { categoryName, fallback ->
+                    scope.launch(Dispatchers.IO) {
+                        database.noteDao().updateCategoryName(categoryName, fallback)
+                    }
+                },
                 modifier = Modifier.padding(paddingValues)
             )
         } else {
@@ -749,7 +939,9 @@ fun MainScreen(
 
                 OutlinedTextField(
                     value = inputText,
-                    onValueChange = { inputText = it },
+                    onValueChange = { newValue ->
+                        inputText = continueChecklistOnEnter(inputText, newValue)
+                    },
                     label = { Text("Введіть сиру думку чи плани...") },
                     modifier = Modifier
                         .fillMaxWidth()
@@ -759,24 +951,57 @@ fun MainScreen(
                 )
                 Spacer(modifier = Modifier.height(12.dp))
 
-                // Дві кнопки: онлайн-аналіз або відкладене збереження в чергу
+                // Основна дія: онлайн-аналіз на всю ширину.
+                Button(
+                    onClick = {
+                        val analyzeHaptic = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            HapticFeedbackConstants.CONFIRM
+                        } else {
+                            HapticFeedbackConstants.VIRTUAL_KEY
+                        }
+                        view.performHapticFeedback(analyzeHaptic)
+                        sendOnlineRequest()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = uiState !is UiState.Loading
+                ) {
+                    Text("Аналізувати...")
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                // Другорядні дії: пряме збереження або відкладена черга.
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Button(
-                        onClick = { sendOnlineRequest() },
+                    OutlinedButton(
+                        onClick = { saveNoteWithoutAnalysis() },
                         modifier = Modifier.weight(1f),
                         enabled = uiState !is UiState.Loading
                     ) {
-                        Text("Аналізувати...")
+                        Icon(
+                            imageVector = Icons.Default.Edit,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Без аналізу",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                     OutlinedButton(
                         onClick = { saveDraftToQueue() },
                         modifier = Modifier.weight(1f),
-                        enabled = uiState !is UiState.Loading && inputText.trim().isNotBlank()
+                        enabled = uiState !is UiState.Loading && inputText.text.trim().isNotBlank()
                     ) {
-                        Text("⏳ В чергу (офлайн)")
+                        Text(
+                            text = "В чергу",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
 
@@ -785,7 +1010,7 @@ fun MainScreen(
                 when (val state = uiState) {
                     is UiState.Idle -> {
                         Text(
-                            "Введіть текст та натисніть «Аналізувати» або збережіть в чергу для відкладеної відправки.",
+                            "Введіть текст та натисніть «Аналізувати», збережіть без аналізу або поставте в чергу для відкладеної відправки.",
                             color = Color.Gray,
                             fontSize = 13.sp
                         )
@@ -799,6 +1024,12 @@ fun MainScreen(
                         var showReminderEditor by remember(state.data.reminderDatetime) {
                             mutableStateOf(false)
                         }
+                        val isDarkTheme = isSystemInDarkTheme() ||
+                            MaterialTheme.colorScheme.surface.luminance() < 0.5f
+                        val previewButtonBorder = BorderStroke(
+                            1.dp,
+                            if (isDarkTheme) Color(0xFFD0D5DD) else MaterialTheme.colorScheme.outline
+                        )
                         Card(
                             modifier = Modifier.fillMaxWidth(),
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
@@ -910,7 +1141,8 @@ fun MainScreen(
                                     Spacer(modifier = Modifier.height(8.dp))
                                     OutlinedButton(
                                         onClick = { showReminderEditor = true },
-                                        modifier = Modifier.fillMaxWidth()
+                                        modifier = Modifier.fillMaxWidth(),
+                                        border = previewButtonBorder
                                     ) {
                                         Icon(
                                             imageVector = Icons.Default.Notifications,
@@ -967,7 +1199,8 @@ fun MainScreen(
                                                 reasoning = state.data.reasoning
                                             )
                                         },
-                                        modifier = Modifier.weight(1f)
+                                        modifier = Modifier.weight(1f),
+                                        border = previewButtonBorder
                                     ) {
                                         Icon(
                                             imageVector = Icons.Default.Edit,
@@ -1088,6 +1321,7 @@ fun MainScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun AllNotesScreen(
     notes: List<NoteEntity>,
@@ -1095,8 +1329,15 @@ fun AllNotesScreen(
     onSelectionChange: (Set<Long>) -> Unit,
     onNoteClick: (NoteEntity) -> Unit,
     onBatchDelete: (Set<Long>) -> Unit,
+    customCategories: List<String> = emptyList(),
+    onCustomCategoriesChange: (List<String>) -> Unit = {},
+    onRenameCategoryInNotes: (oldName: String, newName: String) -> Unit = { _, _ -> },
+    onDeleteCategoryInNotes: (categoryName: String, fallback: String) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val view = LocalView.current
     val baseCategories = listOf("Усі", "Навчання", "Робота", "Покупки", "Особисте", "Плани", "Здоров'я")
     val hasUncategorized = remember(notes) { notes.any { it.category == "Без категорії" } }
     val categories = remember(hasUncategorized) {
@@ -1105,6 +1346,19 @@ fun AllNotesScreen(
     var selectedCategory by remember { mutableStateOf("Усі") }
     var searchQuery by remember { mutableStateOf("") }
     var showBatchDeleteDialog by remember { mutableStateOf(false) }
+    var showAddCategoryDialog by remember { mutableStateOf(false) }
+    var showRenameCategoryDialog by remember { mutableStateOf(false) }
+    var showDeleteCategoryDialog by remember { mutableStateOf(false) }
+    var categoryMenuName by remember { mutableStateOf<String?>(null) }
+    var categoryNameInput by remember { mutableStateOf("") }
+    var categoryError by remember { mutableStateOf<String?>(null) }
+    var categoryBeingEdited by remember { mutableStateOf<String?>(null) }
+    var allChipWidthPx by remember { mutableIntStateOf(0) }
+    val allChipWidthDp = if (allChipWidthPx > 0) {
+        with(density) { allChipWidthPx.toDp() }
+    } else {
+        72.dp
+    }
     val isSelectionMode = selectedNoteIds.isNotEmpty()
     val hapticFeedback = LocalHapticFeedback.current
 
@@ -1206,8 +1460,136 @@ fun AllNotesScreen(
                         } else {
                             null
                         },
-                        label = { Text(category) }
+                        label = { Text(category) },
+                        modifier = if (category == "Усі") {
+                            Modifier.onGloballyPositioned { coordinates ->
+                                allChipWidthPx = coordinates.size.width
+                            }
+                        } else {
+                            Modifier
+                        }
                     )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                item {
+                    Surface(
+                        onClick = {
+                            categoryNameInput = ""
+                            categoryError = null
+                            showAddCategoryDialog = true
+                        },
+                        shape = FilterChipDefaults.shape,
+                        color = Color.Transparent,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier
+                            .width(allChipWidthDp)
+                            .height(FilterChipDefaults.Height)
+                    ) {
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = "Додати категорію",
+                                modifier = Modifier.size(FilterChipDefaults.IconSize)
+                            )
+                        }
+                    }
+                }
+                items(customCategories) { category ->
+                    val isSelected = selectedCategory == category
+                    Box {
+                        Surface(
+                            shape = FilterChipDefaults.shape,
+                            color = if (isSelected) {
+                                MaterialTheme.colorScheme.secondaryContainer
+                            } else {
+                                Color.Transparent
+                            },
+                            contentColor = if (isSelected) {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            border = if (isSelected) {
+                                null
+                            } else {
+                                BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                            },
+                            modifier = Modifier
+                                .height(FilterChipDefaults.Height)
+                                .combinedClickable(
+                                    onClick = { selectedCategory = category },
+                                    onLongClick = {
+                                        view.performHapticFeedback(
+                                            HapticFeedbackConstants.LONG_PRESS
+                                        )
+                                        categoryMenuName = category
+                                    }
+                                )
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Label,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(FilterChipDefaults.IconSize)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = category,
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                            }
+                        }
+                        DropdownMenu(
+                            expanded = categoryMenuName == category,
+                            onDismissRequest = { categoryMenuName = null }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Редагувати") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.Edit,
+                                        contentDescription = null
+                                    )
+                                },
+                                onClick = {
+                                    categoryBeingEdited = category
+                                    categoryNameInput = category
+                                    categoryError = null
+                                    categoryMenuName = null
+                                    showRenameCategoryDialog = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Видалити") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.Delete,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.error
+                                    )
+                                },
+                                onClick = {
+                                    categoryBeingEdited = category
+                                    categoryMenuName = null
+                                    showDeleteCategoryDialog = true
+                                }
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1277,6 +1659,175 @@ fun AllNotesScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showBatchDeleteDialog = false }) {
+                    Text("Скасувати")
+                }
+            }
+        )
+    }
+
+    if (showAddCategoryDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                showAddCategoryDialog = false
+                categoryNameInput = ""
+                categoryError = null
+            },
+            title = { Text("Нова категорія") },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        value = categoryNameInput,
+                        onValueChange = {
+                            categoryNameInput = it
+                            categoryError = null
+                        },
+                        label = { Text("Назва категорії") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    categoryError?.let { error ->
+                        Text(
+                            text = error,
+                            color = MaterialTheme.colorScheme.error,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val name = categoryNameInput.trim()
+                        when {
+                            name.isEmpty() -> categoryError = "Введіть назву категорії"
+                            CustomCategoryStore.isDuplicate(context, name) ->
+                                categoryError = "Така категорія вже існує"
+                            else -> {
+                                CustomCategoryStore.add(context, name)
+                                    ?.let(onCustomCategoriesChange)
+                                showAddCategoryDialog = false
+                                categoryNameInput = ""
+                                categoryError = null
+                            }
+                        }
+                    }
+                ) {
+                    Text("Створити")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showAddCategoryDialog = false
+                        categoryNameInput = ""
+                        categoryError = null
+                    }
+                ) {
+                    Text("Скасувати")
+                }
+            }
+        )
+    }
+
+    if (showRenameCategoryDialog) {
+        val oldName = categoryBeingEdited
+        AlertDialog(
+            onDismissRequest = {
+                showRenameCategoryDialog = false
+                categoryError = null
+            },
+            title = { Text("Редагувати категорію") },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        value = categoryNameInput,
+                        onValueChange = {
+                            categoryNameInput = it
+                            categoryError = null
+                        },
+                        label = { Text("Назва категорії") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    categoryError?.let { error ->
+                        Text(
+                            text = error,
+                            color = MaterialTheme.colorScheme.error,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val name = categoryNameInput.trim()
+                        when {
+                            oldName == null -> showRenameCategoryDialog = false
+                            name.isEmpty() -> categoryError = "Введіть назву категорії"
+                            CustomCategoryStore.isDuplicate(context, name, exclude = oldName) ->
+                                categoryError = "Така категорія вже існує"
+                            else -> {
+                                CustomCategoryStore.rename(context, oldName, name)?.let { updated ->
+                                    onCustomCategoriesChange(updated)
+                                    if (selectedCategory == oldName) {
+                                        selectedCategory = name
+                                    }
+                                    onRenameCategoryInNotes(oldName, name)
+                                }
+                                showRenameCategoryDialog = false
+                                categoryError = null
+                            }
+                        }
+                    }
+                ) {
+                    Text("Зберегти")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showRenameCategoryDialog = false
+                        categoryError = null
+                    }
+                ) {
+                    Text("Скасувати")
+                }
+            }
+        )
+    }
+
+    if (showDeleteCategoryDialog) {
+        val nameToDelete = categoryBeingEdited
+        AlertDialog(
+            onDismissRequest = { showDeleteCategoryDialog = false },
+            title = { Text("Видалити категорію?") },
+            text = {
+                Text(
+                    "Нотатки з категорії «${nameToDelete.orEmpty()}» буде " +
+                        "переміщено до «Без категорії»."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        if (nameToDelete != null) {
+                            onCustomCategoriesChange(
+                                CustomCategoryStore.delete(context, nameToDelete)
+                            )
+                            if (selectedCategory == nameToDelete) {
+                                selectedCategory = "Усі"
+                            }
+                            onDeleteCategoryInNotes(nameToDelete, "Без категорії")
+                        }
+                        showDeleteCategoryDialog = false
+                    }
+                ) {
+                    Text("Видалити")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteCategoryDialog = false }) {
                     Text("Скасувати")
                 }
             }
@@ -1594,6 +2145,9 @@ fun NoteDetailScreen(
     onSend: (NoteEntity) -> Unit,
     initialEditMode: Boolean = false,
     onSaveDraft: (NoteEntity) -> Unit = {},
+    autoOpenReschedule: Boolean = false,
+    onAutoOpenRescheduleHandled: () -> Unit = {},
+    onShowMessage: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -1609,6 +2163,13 @@ fun NoteDetailScreen(
     var showReminderEditor by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
     var showAllDoneDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(autoOpenReschedule) {
+        if (autoOpenReschedule) {
+            showReminderEditor = true
+            onAutoOpenRescheduleHandled()
+        }
+    }
 
     fun resetEditedFields() {
         editedTitle = note.title
@@ -1792,6 +2353,11 @@ fun NoteDetailScreen(
         }
 
         Text("🕐 Створено: $formattedDate", color = Color.Gray, fontSize = 12.sp)
+        val updatedAt = note.updatedAt
+        if (!isEditing && updatedAt != null) {
+            val formattedUpdatedDate = remember(updatedAt) { dateFormat.format(Date(updatedAt)) }
+            Text("Відредаговано: $formattedUpdatedDate", color = Color.Gray, fontSize = 12.sp)
+        }
 
         Spacer(modifier = Modifier.height(16.dp))
         HorizontalDivider()
@@ -1915,7 +2481,11 @@ fun NoteDetailScreen(
                             line.startsWith("- [x] ") ||
                             line.startsWith("- [X] ")
                     }
-                    val updatedFormatType = if (hasChecklistLines) "CHECKLIST" else note.formatType
+                    val updatedFormatType = when {
+                        hasChecklistLines -> "CHECKLIST"
+                        note.formatType == "CHECKLIST" -> "TEXT"
+                        else -> note.formatType
+                    }
                     val updatedNote = note.copy(
                         title = updatedTitle,
                         category = editedCategory,
@@ -1930,7 +2500,7 @@ fun NoteDetailScreen(
                         // Чернетка з прев'ю AI: зберігаємо в Room і повертаємось до прев'ю.
                         onSaveDraft(updatedNote)
                     } else {
-                        onUpdate(updatedNote)
+                        onUpdate(updatedNote.copy(updatedAt = System.currentTimeMillis()))
 
                         val reminderDatetime = editedReminderDatetime
                         if (editedHasReminder && reminderDatetime != null && !isReminderPast(reminderDatetime)) {
@@ -2062,6 +2632,40 @@ fun NoteDetailScreen(
             }
         )
     }
+
+    if (!isEditing && showReminderEditor) {
+        ReminderEditDialog(
+            initialDatetime = note.reminderDatetime ?: defaultReminderDatetime(),
+            onDismiss = { showReminderEditor = false },
+            onConfirm = { newDatetime ->
+                showReminderEditor = false
+                onUpdate(
+                    note.copy(
+                        hasReminder = true,
+                        reminderDatetime = newDatetime
+                    )
+                )
+                ReminderScheduler.scheduleReminder(
+                    context = context,
+                    noteId = note.id,
+                    title = note.title,
+                    content = note.structuredContent.ifBlank { note.rawText },
+                    reminderDatetime = newDatetime
+                )
+                onShowMessage("Нагадування перенесено на $newDatetime")
+            },
+            onDeleteReminder = {
+                showReminderEditor = false
+                onUpdate(
+                    note.copy(
+                        hasReminder = false,
+                        reminderDatetime = null
+                    )
+                )
+                ReminderScheduler.cancelReminder(context, note.id)
+            }
+        )
+    }
 }
 
 @Composable
@@ -2150,7 +2754,10 @@ fun getReadableErrorMessage(e: Throwable): String {
 }
 
 // Функція виклику бекенду
-suspend fun callBackendApi(rawText: String): NoteResponse = withContext(Dispatchers.IO) {
+suspend fun callBackendApi(
+    rawText: String,
+    customCategories: List<String> = emptyList()
+): NoteResponse = withContext(Dispatchers.IO) {
     val url = URL("https://mindnotes-agux.onrender.com/api/v1/notes/analyze")
     val conn = (url.openConnection() as HttpURLConnection).apply {
         requestMethod = "POST"
@@ -2169,6 +2776,9 @@ suspend fun callBackendApi(rawText: String): NoteResponse = withContext(Dispatch
         put("text", rawText)
         put("client_datetime", clientDatetime)
         put("timezone", timezone)
+        if (customCategories.isNotEmpty()) {
+            put("custom_categories", JSONArray(customCategories))
+        }
     }
     OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(body.toString()) }
 

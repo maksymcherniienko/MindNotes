@@ -21,6 +21,8 @@ app = FastAPI(
     description="Backend API для обробки та структурування нотаток за допомогою AI"
 )
 
+BASE_CATEGORIES = ("Навчання", "Робота", "Покупки", "Особисте", "Плани", "Здоров'я")
+
 # --- Pydantic моделі ---
 class NoteAnalyzeRequest(BaseModel):
     text: str = Field(
@@ -39,6 +41,11 @@ class NoteAnalyzeRequest(BaseModel):
         default=None,
         description="IANA-ідентифікатор часового поясу пристрою користувача",
         examples=["Europe/Kyiv"]
+    )
+    custom_categories: Optional[List[str]] = Field(
+        default=None,
+        description="Користувацькі категорії (теми), які AI може обрати замість базових",
+        examples=[["Спорт", "Подорожі"]]
     )
 
 class NoteAnalyzeResponse(BaseModel):
@@ -77,7 +84,11 @@ def resolve_reference_now(client_datetime: Optional[str], timezone_name: Optiona
     return datetime.now(ZoneInfo("Europe/Kyiv"))
 
 
-def local_analyze(text: str, now: Optional[datetime] = None) -> NoteAnalyzeResponse:
+def local_analyze(
+    text: str,
+    now: Optional[datetime] = None,
+    custom_categories: Optional[List[str]] = None,
+) -> NoteAnalyzeResponse:
     lower = text.lower()
 
     if now is None:
@@ -85,7 +96,17 @@ def local_analyze(text: str, now: Optional[datetime] = None) -> NoteAnalyzeRespo
 
     # Визначення категорії
     category = "Особисте"
-    if any(w in lower for w in ["купити", "магазин", "молоко", "хліб", "ціна"]):
+    matched_custom = next(
+        (
+            name.strip()
+            for name in (custom_categories or [])
+            if name and name.strip() and name.strip().lower() in lower
+        ),
+        None,
+    )
+    if matched_custom:
+        category = matched_custom
+    elif any(w in lower for w in ["купити", "магазин", "молоко", "хліб", "ціна"]):
         category = "Покупки"
     elif any(w in lower for w in ["лабораторн", "пара", "універ", "викладач", "сесія", "іспит"]):
         category = "Навчання"
@@ -196,16 +217,31 @@ async def analyze_note(request: NoteAnalyzeRequest):
 
     api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
     reference_now = resolve_reference_now(request.client_datetime, request.timezone)
+    custom_categories = [
+        name.strip()
+        for name in (request.custom_categories or [])
+        if name and name.strip()
+    ][:50]
     if not api_key:
         # Fallback якщо ключ не налаштовано
-        return local_analyze(clean_text, reference_now)
+        return local_analyze(clean_text, reference_now, custom_categories)
 
     now_str = reference_now.strftime("%Y-%m-%d %H:%M (%A)")
+
+    custom_categories_hint = ""
+    if custom_categories:
+        custom_categories_hint = (
+            "\n        Користувацькі категорії (теми): "
+            + ", ".join(f'"{name}"' for name in custom_categories)
+            + ". Обирай одну з них лише тоді, коли текст справді відповідає її темі; "
+            "інакше використовуй базову категорію."
+        )
 
     prompt = f"""
         Ти — аналізатор нотаток.
         Поточний реальний час та дата на пристрої користувача: {now_str} (часовий пояс: {request.timezone or "Europe/Kyiv"}).
         Усі відносні дати ("завтра", "у п'ятницю", "післязавтра", "через 2 години") розраховуй виключно відносно цієї поточної дати!
+        {custom_categories_hint}
 
         Оброби цей текст:
         "{clean_text}"
@@ -218,7 +254,7 @@ async def analyze_note(request: NoteAnalyzeRequest):
         Поверни JSON строго у такій структурі:
         {{
             "title": "Короткий заголовок (3-5 слів)",
-            "category": "Навчання" | "Робота" | "Покупки" | "Особисте" | "Плани" | "Здоров'я",
+            "category": "Навчання" | "Робота" | "Покупки" | "Особисте" | "Плани" | "Здоров'я" | одна з користувацьких категорій,
             "priority": "HIGH" | "MEDIUM" | "LOW",
             "format_type": "CHECKLIST" | "BULLET_LIST" | "TEXT",
             "structured_content": "відформатований текст списком або абзацами",
@@ -255,6 +291,9 @@ async def analyze_note(request: NoteAnalyzeRequest):
                     timeout=min(MODEL_TIMEOUT_SECONDS, remaining_budget),
                 )
                 data = json.loads(response.text)
+                allowed_categories = set(BASE_CATEGORIES) | set(custom_categories)
+                if data.get("category") not in allowed_categories:
+                    data["category"] = "Особисте"
                 return NoteAnalyzeResponse(**data)
             except Exception as e:
                 last_error = e
@@ -269,7 +308,7 @@ async def analyze_note(request: NoteAnalyzeRequest):
 
     # Якщо збій усіх моделей каскаду або мережі — повертаємо результат локального рушія
     try:
-        fallback = local_analyze(clean_text, reference_now)
+        fallback = local_analyze(clean_text, reference_now, custom_categories)
     except Exception as fallback_error:
         last_error = fallback_error
         fallback = NoteAnalyzeResponse(

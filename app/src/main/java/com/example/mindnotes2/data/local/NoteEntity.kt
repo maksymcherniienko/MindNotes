@@ -27,5 +27,6 @@ data class NoteEntity(
     val hasReminder: Boolean = false,
     val reminderDatetime: String? = null,
     val reasoning: String = "",
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long? = null
 )

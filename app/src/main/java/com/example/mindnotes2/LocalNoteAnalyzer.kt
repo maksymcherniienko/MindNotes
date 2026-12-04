@@ -79,11 +79,11 @@ object LocalNoteAnalyzer {
     )
     private val timePrefixRegex = Regex("""(?:^|\s)(?:о|об|в|на)$""", RegexOption.IGNORE_CASE)
 
-    fun analyze(rawText: String): NoteResponse {
+    fun analyze(rawText: String, customCategories: List<String> = emptyList()): NoteResponse {
         val text = rawText.trim()
         val lower = text.lowercase(Locale.ROOT)
 
-        val category = detectCategory(lower)
+        val category = detectCategory(lower, customCategories)
         val (formatType, structuredContent) = buildStructuredContent(text, lower)
         val reminder = parseReminder(text, lower, LocalDateTime.now())
 
@@ -99,13 +99,20 @@ object LocalNoteAnalyzer {
         )
     }
 
-    private fun detectCategory(lower: String): String = when {
-        purchaseKeywords.any { containsKeyword(lower, it) } -> "Покупки"
-        studyKeywords.any { containsKeyword(lower, it) } -> "Навчання"
-        workKeywords.any { containsKeyword(lower, it) } -> "Робота"
-        healthKeywords.any { containsKeyword(lower, it) } -> "Здоров'я"
-        plansKeywords.any { containsKeyword(lower, it) } -> "Плани"
-        else -> "Особисте"
+    private fun detectCategory(lower: String, customCategories: List<String>): String {
+        // User-created categories take precedence when the text explicitly mentions them.
+        customCategories.firstOrNull { category ->
+            category.isNotBlank() && containsKeyword(lower, category)
+        }?.let { return it.trim() }
+
+        return when {
+            purchaseKeywords.any { containsKeyword(lower, it) } -> "Покупки"
+            studyKeywords.any { containsKeyword(lower, it) } -> "Навчання"
+            workKeywords.any { containsKeyword(lower, it) } -> "Робота"
+            healthKeywords.any { containsKeyword(lower, it) } -> "Здоров'я"
+            plansKeywords.any { containsKeyword(lower, it) } -> "Плани"
+            else -> "Особисте"
+        }
     }
 
     private fun detectPriority(text: String, lower: String): String {

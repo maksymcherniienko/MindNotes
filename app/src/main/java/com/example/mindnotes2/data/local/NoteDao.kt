@@ -26,4 +26,7 @@ interface NoteDao {
 
     @Update
     suspend fun update(note: NoteEntity): Int //оновлює нотатку в БД, повертає кількість оновлених рядків
+
+    @Query("UPDATE notes SET category = :newCategory WHERE category = :oldCategory")
+    suspend fun updateCategoryName(oldCategory: String, newCategory: String)
 }

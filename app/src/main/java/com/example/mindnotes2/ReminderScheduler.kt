@@ -32,6 +32,8 @@ object ReminderScheduler {
     const val EXTRA_TITLE = "extra_title"
     const val EXTRA_CONTENT = "extra_content"
     const val EXTRA_OPEN_NOTE_ID = "extra_open_note_id"
+    const val ACTION_SNOOZE_10M = "com.example.mindnotes2.ACTION_SNOOZE_10M"
+    const val EXTRA_OPEN_RESCHEDULE_DIALOG = "extra_open_reschedule_dialog"
 
     private val reminderFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
 
@@ -176,26 +178,67 @@ object ReminderScheduler {
  */
 class ReminderReceiver : BroadcastReceiver() {
 
-    override fun onReceive(context: Context, intent: Intent) {
-        ReminderScheduler.createNotificationChannel(context)
+    override fun onReceive(context: Context?, intent: Intent?) {
+        if (intent?.action == ReminderScheduler.ACTION_SNOOZE_10M) {
+            val appContext = context?.applicationContext ?: return
+            val noteId = intent.getLongExtra(ReminderScheduler.EXTRA_NOTE_ID, 0L)
+            val title = intent.getStringExtra(ReminderScheduler.EXTRA_TITLE).orEmpty()
+            val content = intent.getStringExtra(ReminderScheduler.EXTRA_CONTENT).orEmpty()
 
-        val noteId = intent.getLongExtra(ReminderScheduler.EXTRA_NOTE_ID, 0L)
-        val title = intent.getStringExtra(ReminderScheduler.EXTRA_TITLE).orEmpty()
+            val notificationManager =
+                appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            notificationManager.cancel(noteId.toInt())
+
+            val newDatetime = LocalDateTime.now()
+                .plusMinutes(10)
+                .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
+            val pendingResult = goAsync()
+            CoroutineScope(Dispatchers.IO).launch {
+                try {
+                    val noteDao = AppDatabase.getInstance(appContext).noteDao()
+                    val note = noteDao.getNoteById(noteId)
+                    if (note != null) {
+                        noteDao.update(
+                            note.copy(
+                                hasReminder = true,
+                                reminderDatetime = newDatetime
+                            )
+                        )
+                    }
+                    ReminderScheduler.scheduleReminder(
+                        context = appContext,
+                        noteId = noteId,
+                        title = title,
+                        content = content,
+                        reminderDatetime = newDatetime
+                    )
+                } finally {
+                    pendingResult.finish()
+                }
+            }
+            return
+        }
+
+        val appContext = context?.applicationContext ?: return
+        ReminderScheduler.createNotificationChannel(appContext)
+
+        val noteId = intent?.getLongExtra(ReminderScheduler.EXTRA_NOTE_ID, 0L) ?: 0L
+        val title = intent?.getStringExtra(ReminderScheduler.EXTRA_TITLE).orEmpty()
         val content = formatChecklistPreview(
-            intent.getStringExtra(ReminderScheduler.EXTRA_CONTENT).orEmpty()
+            intent?.getStringExtra(ReminderScheduler.EXTRA_CONTENT).orEmpty()
         )
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+            appContext.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
         ) {
             return
         }
 
         val contentIntent = PendingIntent.getActivity(
-            context,
+            appContext,
             noteId.toInt(),
-            Intent(context, MainActivity::class.java).apply {
+            Intent(appContext, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_CLEAR_TOP or
                     Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -205,9 +248,36 @@ class ReminderReceiver : BroadcastReceiver() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val snoozeIntent = Intent(appContext, ReminderReceiver::class.java).apply {
+            action = ReminderScheduler.ACTION_SNOOZE_10M
+            putExtra(ReminderScheduler.EXTRA_NOTE_ID, noteId)
+            putExtra(ReminderScheduler.EXTRA_TITLE, title)
+            putExtra(ReminderScheduler.EXTRA_CONTENT, content)
+        }
+        val snoozePendingIntent = PendingIntent.getBroadcast(
+            appContext,
+            (noteId.toInt() * 10) + 1,
+            snoozeIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val rescheduleIntent = Intent(appContext, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(ReminderScheduler.EXTRA_OPEN_NOTE_ID, noteId)
+            putExtra(ReminderScheduler.EXTRA_OPEN_RESCHEDULE_DIALOG, true)
+        }
+        val reschedulePendingIntent = PendingIntent.getActivity(
+            appContext,
+            (noteId.toInt() * 10) + 2,
+            rescheduleIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val preview = content.ifBlank { title }.take(180)
 
-        val notification = NotificationCompat.Builder(context, ReminderScheduler.CHANNEL_ID)
+        val notification = NotificationCompat.Builder(appContext, ReminderScheduler.CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentTitle(title.ifBlank { "Нагадування MindNotes" })
             .setContentText(preview)
@@ -217,10 +287,20 @@ class ReminderReceiver : BroadcastReceiver() {
             .setDefaults(NotificationCompat.DEFAULT_ALL)
             .setAutoCancel(true)
             .setContentIntent(contentIntent)
+            .addAction(
+                android.R.drawable.ic_menu_recent_history,
+                "+10 хв",
+                snoozePendingIntent
+            )
+            .addAction(
+                android.R.drawable.ic_menu_edit,
+                "Інший час",
+                reschedulePendingIntent
+            )
             .build()
 
         val notificationManager =
-            context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         notificationManager.notify(noteId.toInt(), notification)
     }
 }
