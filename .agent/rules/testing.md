@@ -16,8 +16,9 @@ glob: "**/*Test*, **/test_*"
   - Список дій → `200 OK`, `format_type == "CHECKLIST"`, маркери `- [ ]`.
   - Часовий маркер → `has_reminder == true`, `reminder_datetime` у форматі `YYYY-MM-DD HH:MM`.
   - Суцільний текст → `format_type == "TEXT"`, абзаци через `\n\n`.
+  - `custom_categories` → пріоритетний вибір тематичної користувацької категорії, очищення порожніх значень та ліміт до 50 елементів.
   - Невалідний ввід (`""`, `"  "`, `< 3` символів) → клієнт блокує відправку (`UiState.Error`), бекенд повертає `422`.
-  - Відсутній `GEMINI_API_KEY` або таймаут → `200 OK` через `local_analyze` (без падіння у `500`).
+  - Відсутній `GEMINI_API_KEY`, мережевий збій, `401` або таймаут каскаду → `200 OK` через `local_analyze` (без падіння у `500`).
 - **Android UI & Room (`NoteDaoTest`):**
-  - Помилка мережі → `UiState.Error` зі збереженням введеного тексту та кнопкою `Retry`.
-  - `insert` / `getAllNotes().first()` / `delete` / збереження `priority == "HIGH"` у `Room.inMemoryDatabaseBuilder`.
+  - Помилка мережі / недоступний сервер → автоперехід на `LocalNoteAnalyzer` (прев'ю `UiState.Success`), а при явному `UiState.Error` — збереження тексту та кнопка `Повторити`.
+  - `insert` / `getAllNotes().first()` / `delete` / `updateCategoryName` / збереження `priority == "HIGH"` і `updatedAt` у `Room.inMemoryDatabaseBuilder`.

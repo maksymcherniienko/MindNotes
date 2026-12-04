@@ -5,27 +5,37 @@ description: Архітектура Android/FastAPI, схема Room БД, по�
 # Архітектура та технічні обмеження
 
 ## Компоненти
-- **Android UI (Jetpack Compose):** `MainScreen` (`Scaffold` + `NavigationBar` з вкладками `Створити нотатку` / `Усі нотатки`, `BackHandler` для навігації `NoteDetailScreen` → `selectionMode` → `CREATE_NOTE`), `AllNotesScreen` (`LazyVerticalStaggeredGrid`, пошук, фільтр-чіпи з іконками, multi-select), `NoteQueueCard`, `NoteDetailScreen` (перегляд/редагування заголовка, тексту, категорії, пріоритету та нагадувань; редагування чернетки з прев'ю AI перед збереженням; автопродовження пунктів чекліста `- [ ] ` на Enter у режимі редагування), `FormattedNoteContent` (інтерактивні чеклісти), `ReminderEditDialog`, `StatusBadge`, `SnackbarHost`. Стан аналізу через `sealed class UiState` (`Idle`, `Loading`, `Success`, `Error`).
-- **Android Notifications & Alarms (`ReminderScheduler.kt`):** `ReminderScheduler` (`AlarmManager` exact/inexact + `NotificationChannel`), `ReminderReceiver` (публікація сповіщень з deep-link `EXTRA_OPEN_NOTE_ID`), `BootReceiver` (`BOOT_COMPLETED` перепланування з Room). Дозволи в `AndroidManifest.xml`: `POST_NOTIFICATIONS`, `SCHEDULE_EXACT_ALARM`, `RECEIVE_BOOT_COMPLETED`.
-- **Android Persistence (Room SQLite v3 + KSP2):**
-  - `NoteEntity` (таблиця `notes`): `id`, `rawText`, `status`, `title`, `category`, `priority`, `formatType`, `structuredContent`, `hasReminder`, `reminderDatetime`, `reasoning`, `createdAt`.
-  - `NoteDao`: `insert`, `getAllNotes(): Flow<List<NoteEntity>>` (`ORDER BY createdAt DESC`), `getNoteById`, `delete`, `update`.
-  - `AppDatabase`: Singleton (`getInstance`, `fallbackToDestructiveMigration`).
-- **Android Network (`callBackendApi`):** `HttpURLConnection` у `Dispatchers.IO` (connect timeout: 5s, read timeout: 15s), мапінг винятків у `getReadableErrorMessage`.
+- **Android UI (Jetpack Compose, portrait-locked):**
+  - `MainActivity`: `android:screenOrientation="portrait"`, `windowSoftInputMode="adjustResize"`, `enableEdgeToEdge()`, обробка deep-link (`EXTRA_OPEN_NOTE_ID`, `EXTRA_OPEN_RESCHEDULE_DIALOG`).
+  - `MainScreen`: `Scaffold` + `NavigationBar` (ховається при відкритій клавіатурі `isImeVisible` + `consumeWindowInsets(paddingValues)` і `imePadding()`), вкладки `Створити нотатку` / `Усі нотатки`, `BackHandler` (`NoteDetailScreen` → `selectionMode` → `CREATE_NOTE`).
+  - Створення нотатки: кнопка `Аналізувати...` (AI-аналіз з fallback на `LocalNoteAnalyzer`), розділений ряд дій `Без аналізу` (пряме збереження зі статусом `Готово` та категорією `Без категорії`) і `В чергу` (статус `Очікує`); дворівневий тактильний відгук (`CONFIRM`/`VIRTUAL_KEY` для аналізу, `CLOCK_TICK` для перемикання вкладок); висококонтрастні рамки кнопок прев'ю у темній темі (`Color(0xFFD0D5DD)`).
+  - `AllNotesScreen`: пошук, синхронізований дворядковий горизонтальний скрол категорій (`horizontalScroll(categoriesScrollState)` — вбудовані вгорі, користувацькі + кнопка `+` ширини чіпа `Усі` знизу), довге натискання на користувацьку категорію відкриває `DropdownMenu` (`Редагувати` / `Видалити` з підтвердженням), `LazyVerticalStaggeredGrid`, multi-select.
+  - `NoteDetailScreen`: перегляд/редагування заголовка, тексту, категорії (вбудовані + користувацькі), пріоритету, нагадувань (`ReminderEditDialog`) та мітки `Відредаговано: ...` (`updatedAt`); редагування чернетки з прев'ю AI; `continueChecklistOnEnter` (автопродовження `-- `, сумісність з `- [ ] ` / `- [x] `).
+  - `FormattedNoteContent` (інтерактивні чеклісти з нормалізацією знятих пунктів у `-- `), `NoteQueueCard`, `StatusBadge`, `SnackbarHost`. Стан аналізу: `sealed class UiState` (`Idle`, `Loading`, `Success`, `Error`).
+- **Custom Categories (`SharedPreferences`):** `CustomCategoryStore` (`"mindnotes_prefs"`, ключ `"custom_categories"`) зберігає `CustomCategory(name, iconKey)` у JSON; `CategoryIconPalette` надає фіксовану палітру з 12 іконок `material-icons-core` і snapshot-реєстр для синхронного відображення.
+- **Android Notifications & Alarms (`ReminderScheduler.kt`):** `ReminderScheduler` (`AlarmManager` exact/inexact + `NotificationChannel`), `ReminderReceiver` (публікація сповіщень з deep-link `EXTRA_OPEN_NOTE_ID` та кнопками дій: ліва `+10 хв` — broadcast `ACTION_SNOOZE_10M`, права `Інший час` — deep-link `EXTRA_OPEN_RESCHEDULE_DIALOG`), `BootReceiver` (`BOOT_COMPLETED` перепланування з Room). Дозволи в `AndroidManifest.xml`: `INTERNET`, `POST_NOTIFICATIONS`, `SCHEDULE_EXACT_ALARM`, `RECEIVE_BOOT_COMPLETED`.
+- **Android Persistence (Room SQLite v4 + KSP2):**
+  - `NoteEntity` (таблиця `notes`): `id`, `rawText`, `status`, `title`, `category`, `priority`, `formatType`, `structuredContent`, `hasReminder`, `reminderDatetime`, `reasoning`, `createdAt`, `updatedAt: Long?`.
+  - `NoteDao`: `insert`, `getAllNotes(): Flow<List<NoteEntity>>` (`ORDER BY createdAt DESC`), `getNoteById`, `delete`, `update`, `updateCategoryName(oldCategory, newCategory)`.
+  - `AppDatabase`: Singleton (`getInstance`, `version = 4`, `fallbackToDestructiveMigration(dropAllTables = true)`).
+- **Android Network & Offline Fallback:** `callBackendApi` (`HttpURLConnection` у `Dispatchers.IO`, connect timeout: 5s, read timeout: 15s, передає `text`, `client_datetime`, `timezone`, `custom_categories`) + `LocalNoteAnalyzer.kt` (локальний евристичний аналізатор на пристрої при недоступності бекенду/мережі).
 - **Backend (`backend/main.py`):** FastAPI + Pydantic DTOs (`NoteAnalyzeRequest`, `NoteAnalyzeResponse`), каскад `google.genai` + резервний `local_analyze`.
 - **Backend entrypoint (`backend/app.py`):** монтує Gradio UI на `/` через `gr.mount_gradio_app(...)`, зберігаючи маршрути FastAPI (`/health`, `/api/v1/notes/analyze`); запуск через `uvicorn` на порту `GRADIO_SERVER_PORT` (типово 7860).
 
 ## Потік даних
 ~~~text
 MainScreen (UiState.Loading)
-  └─► POST /api/v1/notes/analyze (Dispatchers.IO)
+  └─► POST /api/v1/notes/analyze (Dispatchers.IO, + custom_categories)
         ├─► [GEMINI_API_KEY є] ─► Gemini cascade ─► JSON
-        └─► [Збій / без ключа] ─► local_analyze  ─► JSON
-  └─► UiState.Success ─► NoteDao.insert (Room) ─► ReminderScheduler.scheduleReminder
-        └─► Flow ─► MainScreen ("Останні 3") / AllNotesScreen (LazyVerticalStaggeredGrid)
+        ├─► [Збій / без ключа] ─► backend local_analyze ─► JSON
+        └─► [Мережа / сервер недоступний] ─► LocalNoteAnalyzer (on-device) ─► NoteResponse
+  └─► UiState.Success ─► NoteDao.insert (Room v4) ─► ReminderScheduler.scheduleReminder
+        └─► Flow ─► MainScreen ("Останні нотатки") / AllNotesScreen (LazyVerticalStaggeredGrid)
 
-ReminderReceiver (Notification Tap)
-  └─► MainActivity (EXTRA_OPEN_NOTE_ID) ─► NoteDetailScreen
+ReminderReceiver
+  ├─► [Tap] ─► MainActivity (EXTRA_OPEN_NOTE_ID) ─► NoteDetailScreen
+  ├─► [+10 хв / ACTION_SNOOZE_10M] ─► NoteDao.update (+10 min) ─► ReminderScheduler.scheduleReminder
+  └─► [Інший час / EXTRA_OPEN_RESCHEDULE_DIALOG] ─► NoteDetailScreen ─► ReminderEditDialog
 ~~~
 
 ## Активні обмеження та техборг
