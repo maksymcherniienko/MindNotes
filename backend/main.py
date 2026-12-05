@@ -306,5 +306,5 @@ async def analyze_note(request: NoteAnalyzeRequest):
             reasoning="Локальний аналіз недоступний; збережено сирий текст.",
         )
     if last_error is not None:
-        fallback.reasoning += f" (Збій AI: {str(last_error)[:50]})"
+        fallback.reasoning += f" (Збій AI: {last_error})"
     return fallback
