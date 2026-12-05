@@ -4,7 +4,7 @@ import json
 import ssl
 import time
 import asyncio
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Optional, List
 from zoneinfo import ZoneInfo
 from fastapi import FastAPI, HTTPException, status
@@ -86,13 +86,9 @@ def resolve_reference_now(client_datetime: Optional[str], timezone_name: Optiona
 
 def local_analyze(
     text: str,
-    now: Optional[datetime] = None,
     custom_categories: Optional[List[str]] = None,
 ) -> NoteAnalyzeResponse:
     lower = text.lower()
-
-    if now is None:
-        now = datetime.now(ZoneInfo("Europe/Kyiv"))
 
     # Визначення категорії
     category = "Особисте"
@@ -115,23 +111,6 @@ def local_analyze(
     elif any(w in lower for w in ["тренування", "зал", "лікар", "аптека"]):
         category = "Здоров'я"
 
-    # Виявлення дати/часу
-    # Динамічний розрахунок від локального часу клієнта (або сервера)
-    has_reminder = False
-    reminder_time = None
-    if "завтра" in lower:
-        target_date = now + timedelta(days=1)
-        reminder_time = target_date.strftime("%Y-%m-%d 10:00")
-        has_reminder = True
-    elif "післязавтра" in lower:
-        target_date = now + timedelta(days=2)
-        reminder_time = target_date.strftime("%Y-%m-%d 10:00")
-        has_reminder = True
-    elif re.search(r"\bдедлайн\b|\bзустріч\b|\b[ов]\s+\d{1,2}(?::\d{2})?\b", lower):
-        target_date = now + timedelta(hours=3)
-        reminder_time = target_date.strftime("%Y-%m-%d %H:00")
-        has_reminder = True
-
     # Форматування списку
     lines = [item.strip() for item in re.split(r"[,;\n]", text) if item.strip()]
     action_keywords = (
@@ -152,11 +131,11 @@ def local_analyze(
     return NoteAnalyzeResponse(
         title=title,
         category=category,
-        priority="HIGH" if any(w in lower for w in ["терміново", "важливо", "дедлайн", "аварійно", "негайно"]) else ("LOW" if category == "Покупки" and not has_reminder else "MEDIUM"),
+        priority="HIGH" if any(w in lower for w in ["терміново", "важливо", "дедлайн", "аварійно", "негайно"]) else ("LOW" if category == "Покупки" else "MEDIUM"),
         format_type=format_type,
         structured_content=structured_content,
-        has_reminder=has_reminder,
-        reminder_datetime=reminder_time,
+        has_reminder=False,
+        reminder_datetime=None,
         reasoning="Оброблено локальним евристичним рушієм бекенду"
     )
 
@@ -216,7 +195,6 @@ async def analyze_note(request: NoteAnalyzeRequest):
         )
 
     api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
-    reference_now = resolve_reference_now(request.client_datetime, request.timezone)
     custom_categories = [
         name.strip()
         for name in (request.custom_categories or [])
@@ -224,8 +202,9 @@ async def analyze_note(request: NoteAnalyzeRequest):
     ][:50]
     if not api_key:
         # Fallback якщо ключ не налаштовано
-        return local_analyze(clean_text, reference_now, custom_categories)
+        return local_analyze(clean_text, custom_categories)
 
+    reference_now = resolve_reference_now(request.client_datetime, request.timezone)
     now_str = reference_now.strftime("%Y-%m-%d %H:%M (%A)")
 
     custom_categories_hint = ""
@@ -247,14 +226,14 @@ async def analyze_note(request: NoteAnalyzeRequest):
         "{clean_text}"
 
         Правила вибору категорії (category — суворий пріоритет):
-- ПРІОРИТЕТ 1 (Користувацькі категорії): Спочатку обов'язково перевір, чи підходить текст нотатки за змістом або темою до однієї з користувацьких категорій (якщо вони передані вище). Якщо є хоча б дотичний тематичний зв'язок — ОБОВ'ЯЗКОВО обирай користувацьку категорію, навіть якщо нотатка одночасно підходить під вбудовану (наприклад, покупки, задачі чи плани по цій темі).
-- ПРІОРИТЕТ 2 (Вбудовані категорії): Обирай одну зі стандартних категорій ("Навчання", "Робота", "Покупки", "Особисте", "Плани", "Здоров'я") ТІЛЬКИ тоді, коли користувацьких категорій немає або жодна з них не стосується змісту нотатки.
-- Повертай точну назву обраної категорії без зміни регістру чи слів.
+        - ПРІОРИТЕТ 1 (Користувацькі категорії): Спочатку обов'язково перевір, чи підходить текст нотатки за змістом або темою до однієї з користувацьких категорій (якщо вони передані вище). Якщо є хоча б дотичний тематичний зв'язок — ОБОВ'ЯЗКОВО обирай користувацьку категорію, навіть якщо нотатка одночасно підходить під вбудовану (наприклад, покупки, задачі чи плани по цій темі).
+        - ПРІОРИТЕТ 2 (Вбудовані категорії): Обирай одну зі стандартних категорій ("Навчання", "Робота", "Покупки", "Особисте", "Плани", "Здоров'я") ТІЛЬКИ тоді, коли користувацьких категорій немає або жодна з них не стосується змісту нотатки.
+        - Повертай точну назву обраної категорії без зміни регістру чи слів.
 
         Правила форматування (format_type та structured_content):
-- Використовуй format_type = "CHECKLIST" (кожен пункт з нового рядка у форматі `- [ ] <пункт>`) не лише для покупок, а й завжди, коли текст містить задачі, завдання, справи, плани, to-do, робочі/навчальні кроки або кілька дій, які можна виконати й відмітити.
-- Використовуй format_type = "TEXT" лише для оповідних думок, ідей або поодиноких недієвих тверджень.
-- Використовуй format_type = "BULLET_LIST" лише для довідкових списків без дій, які не потрібно відмічати як виконані.
+        - Використовуй format_type = "CHECKLIST" (кожен пункт з нового рядка у форматі `- [ ] <пункт>`) не лише для покупок, а й завжди, коли текст містить задачі, завдання, справи, плани, to-do, робочі/навчальні кроки або кілька дій, які можна виконати й відмітити.
+        - Використовуй format_type = "TEXT" лише для оповідних думок, ідей або поодиноких недієвих тверджень.
+        - Використовуй format_type = "BULLET_LIST" лише для довідкових списків без дій, які не потрібно відмічати як виконані.
 
         Поверни JSON строго у такій структурі:
         {{
@@ -313,7 +292,7 @@ async def analyze_note(request: NoteAnalyzeRequest):
 
     # Якщо збій усіх моделей каскаду або мережі — повертаємо результат локального рушія
     try:
-        fallback = local_analyze(clean_text, reference_now, custom_categories)
+        fallback = local_analyze(clean_text, custom_categories)
     except Exception as fallback_error:
         last_error = fallback_error
         fallback = NoteAnalyzeResponse(
