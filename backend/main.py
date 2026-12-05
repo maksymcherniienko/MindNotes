@@ -248,7 +248,13 @@ async def analyze_note(request: NoteAnalyzeRequest):
         }}
         """
 
-    last_error: Optional[Exception] = None
+    failures: list[str] = []
+
+    def with_diagnostics(result: NoteAnalyzeResponse) -> NoteAnalyzeResponse:
+        if failures:
+            result.reasoning += "\nЗбої під час обробки:\n" + "\n".join(failures)
+        return result
+
     cascade_started_at = time.monotonic()
 
     try:
@@ -278,9 +284,9 @@ async def analyze_note(request: NoteAnalyzeRequest):
                 allowed_categories = set(BASE_CATEGORIES) | set(custom_categories)
                 if data.get("category") not in allowed_categories:
                     data["category"] = "Особисте"
-                return NoteAnalyzeResponse(**data)
+                return with_diagnostics(NoteAnalyzeResponse(**data))
             except Exception as e:
-                last_error = e
+                failures.append(f"{model_name} — {type(e).__name__}: {e}".rstrip(": "))
                 # Мережа/таймаут/невалідний ключ не виправляться іншою моделлю —
                 # одразу переходимо до локального рушія.
                 if _is_non_transient_gemini_error(e):
@@ -288,13 +294,13 @@ async def analyze_note(request: NoteAnalyzeRequest):
                 # Інші збої (429, 500/503, 403/404, невалідний JSON) — пробуємо наступну модель.
                 continue
     except Exception as e:
-        last_error = e
+        failures.append(f"Клієнт Gemini — {type(e).__name__}: {e}".rstrip(": "))
 
     # Якщо збій усіх моделей каскаду або мережі — повертаємо результат локального рушія
     try:
         fallback = local_analyze(clean_text, custom_categories)
     except Exception as fallback_error:
-        last_error = fallback_error
+        failures.append(f"Локальний аналіз — {type(fallback_error).__name__}: {fallback_error}".rstrip(": "))
         fallback = NoteAnalyzeResponse(
             title=" ".join(clean_text.split()[:4]).capitalize(),
             category="Особисте",
@@ -305,6 +311,4 @@ async def analyze_note(request: NoteAnalyzeRequest):
             reminder_datetime=None,
             reasoning="Локальний аналіз недоступний; збережено сирий текст.",
         )
-    if last_error is not None:
-        fallback.reasoning += f" (Збій AI: {last_error})"
-    return fallback
+    return with_diagnostics(fallback)
