@@ -125,7 +125,7 @@ sealed class UiState {
     object Idle : UiState()
     object Loading : UiState()
     data class Success(val data: NoteResponse, val rawText: String) : UiState()
-    data class Error(val message: String, val rawText: String = "") : UiState()
+    data class Error(val message: String) : UiState()
 }
 
 enum class AppTab {
@@ -647,15 +647,24 @@ fun MainScreen(
         }
     }
 
+    fun noteLengthError(text: String): String? = when (text.codePointCount(0, text.length)) {
+        in 0..2 -> "Введіть щонайменше 3 символи"
+        in 3..2000 -> null
+        else -> "Скоротіть текст до 2000 символів"
+    }
+
+    fun validateInput(text: String): Boolean {
+        val error = noteLengthError(text) ?: return true
+        uiState = UiState.Error(error)
+        return false
+    }
+
     /**
      * Відправка запиту в режимі реального часу (онлайн).
      */
     fun sendOnlineRequest() {
         val trimmed = inputText.text.trim()
-        if (trimmed.length < 3) {
-            uiState = UiState.Error("Введіть щонайменше 3 символи", trimmed)
-            return
-        }
+        if (!validateInput(trimmed)) return
 
         focusManager.clearFocus()
         keyboardController?.hide()
@@ -679,12 +688,9 @@ fun MainScreen(
     /**
      * Сценарій 1: Зберегти запит локально в чергу (офлайн/відкладено) у статусі "Очікує".
      */
-    fun saveDraftToQueue(customText: String? = null) {
-        val textToSave = (customText ?: inputText.text).trim()
-        if (textToSave.length < 3) {
-            uiState = UiState.Error("Введіть щонайменше 3 символи", textToSave)
-            return
-        }
+    fun saveDraftToQueue() {
+        val textToSave = inputText.text.trim()
+        if (!validateInput(textToSave)) return
 
         scope.launch(Dispatchers.IO) {
             val pendingEntity = NoteEntity(
@@ -696,9 +702,7 @@ fun MainScreen(
             )
             database.noteDao().insert(pendingEntity)
             withContext(Dispatchers.Main) {
-                if (customText == null) {
-                    inputText = TextFieldValue("")
-                }
+                inputText = TextFieldValue("")
                 uiState = UiState.Idle
             }
         }
@@ -709,10 +713,7 @@ fun MainScreen(
      */
     fun saveNoteWithoutAnalysis() {
         val trimmed = inputText.text.trim()
-        if (trimmed.length < 3) {
-            uiState = UiState.Error("Введіть щонайменше 3 символи", trimmed)
-            return
-        }
+        if (!validateInput(trimmed)) return
 
         focusManager.clearFocus()
         keyboardController?.hide()
@@ -844,6 +845,13 @@ fun MainScreen(
             return
         }
 
+        val queryText = note.rawText.ifBlank { note.structuredContent }.trim()
+        val error = noteLengthError(queryText)
+        if (error != null) {
+            showAppSnackbar(error)
+            return
+        }
+
         // Реєстрація активного запиту
         activeSendingIds.add(note.id)
 
@@ -854,7 +862,6 @@ fun MainScreen(
                 database.noteDao().update(sendingNote)
 
                 // 2. Виконання мережевого запиту до backend
-                val queryText = if (note.rawText.isNotBlank()) note.rawText else note.structuredContent
                 val result = callBackendApi(queryText, customCategories.map { it.name })
 
                 // 3. Стан "Готово": прив'язка результату та збереження в історію
@@ -1335,33 +1342,12 @@ fun MainScreen(
                             modifier = Modifier.fillMaxWidth(),
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
                         ) {
-                            Column(modifier = Modifier.padding(14.dp)) {
-                                Text(
-                                    text = state.message,
-                                    color = MaterialTheme.colorScheme.onErrorContainer,
-                                    fontSize = 14.sp
-                                )
-                                Spacer(modifier = Modifier.height(10.dp))
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    OutlinedButton(
-                                        onClick = { sendOnlineRequest() },
-                                        modifier = Modifier.weight(1f)
-                                    ) {
-                                        Text("Повторити")
-                                    }
-                                    if (state.rawText.isNotBlank()) {
-                                        Button(
-                                            onClick = { saveDraftToQueue(state.rawText) },
-                                            modifier = Modifier.weight(1f)
-                                        ) {
-                                            Text("Зберегти в чергу")
-                                        }
-                                    }
-                                }
-                            }
+                            Text(
+                                text = state.message,
+                                modifier = Modifier.padding(14.dp),
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                fontSize = 14.sp
+                            )
                         }
                     }
                 }
