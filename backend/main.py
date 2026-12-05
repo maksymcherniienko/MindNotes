@@ -153,9 +153,9 @@ MODEL_CASCADE = (
     "gemini-3.1-flash-lite",
     "gemini-2.5-flash-lite",
 )
-MODEL_TIMEOUT_SECONDS = 3.5
+MODEL_TIMEOUT_SECONDS = 20
 MODEL_TIMEOUT_MS = int(MODEL_TIMEOUT_SECONDS * 1000)
-CASCADE_TOTAL_BUDGET_SECONDS = 9.0
+CASCADE_TOTAL_BUDGET_SECONDS = 60
 
 
 def _is_non_transient_gemini_error(exc: Exception) -> bool:
