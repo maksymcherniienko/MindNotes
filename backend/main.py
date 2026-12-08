@@ -429,11 +429,15 @@ def build_analysis_prompt(
         Правила визначення нагадування (СУВОРИЙ КОНТРАКТ):
         - НІКОЛИ не вигадуй час за замовчуванням (наприклад 09:00 чи 10:00), якщо користувач не вказав годину або відносну тривалість!
         - "ready": є намір нагадування/запланованої дії І є точний майбутній час або повна відносна тривалість ("о 15:30", "через 30 хвилин"). Тоді: reminder_status="ready", has_reminder=true, reminder_datetime="YYYY-MM-DD HH:MM", reminder_date=null.
-        - "needs_time": є чіткий запит нагадування ("Нагадай...", "Нагадати...", "Постав нагадування...") і одна зрозуміла дата, але БЕЗ часу. Тоді: reminder_status="needs_time", has_reminder=false, reminder_datetime=null, reminder_date="YYYY-MM-DD".
-        - "none": звичайна нотатка (навіть якщо згадано дату, напр. "Завтра вихідний", "15.12 день народження у друга"), або запит нагадування без дати / з суперечливими датами. Тоді: reminder_status="none", has_reminder=false, reminder_datetime=null, reminder_date=null.
+        - "needs_time": є одна однозначно визначена дата, а з контексту зрозуміло, що користувач планує дію, має зобов’язання або хоче отримати нагадування. Обирай цей стан, якщо для планування потрібен точний час, а його пропущено або описано приблизно ("вранці", "після обіду", "увечері"). Слова "нагадай", "нагадати" та "постав нагадування" підсилюють висновок. Дію також може виражати формулювання на кшталт "треба здати", "маю забрати" або "подзвонити завтра". Звичайна згадка дати без дії або наміру нагадати відповідає "none".
+        Тоді: reminder_status="needs_time", has_reminder=false, reminder_datetime=null, reminder_date="YYYY-MM-DD".
+
+        - "Завтра треба здати звіт" → "needs_time", reminder_date — завтрашня дата.
+        - "Завтра ввечері подзвонити мамі" → "needs_time", reminder_date — завтрашня дата.
+        - "Побачив гарного кота на вулиці" → "none".        - "none": звичайна нотатка (навіть якщо згадано дату, напр. "Завтра вихідний", "15.12 день народження у друга"), або запит нагадування без дати / з суперечливими датами. Тоді: reminder_status="none", has_reminder=false, reminder_datetime=null, reminder_date=null.
 
         Приклади:
-        1) "Завтра вихідний" -> reminder_status="none", has_reminder=false, reminder_datetime=null, reminder_date=null.
+        1) "Сьогодні почуваю себе погано, напевно захворів" -> reminder_status="none", has_reminder=false, reminder_datetime=null, reminder_date=null.
         2) "Нагадай завтра здати звіт" -> reminder_status="needs_time", has_reminder=false, reminder_datetime=null, reminder_date="YYYY-MM-DD" (завтрашня дата).
         3) "Нагадай завтра о 15:30 здати звіт" -> reminder_status="ready", has_reminder=true, reminder_datetime="YYYY-MM-DD 15:30", reminder_date=null.
         4) "Через 30 хвилин випити воду" -> reminder_status="ready", has_reminder=true, reminder_datetime="YYYY-MM-DD HH:MM" (+30 хв), reminder_date=null.
