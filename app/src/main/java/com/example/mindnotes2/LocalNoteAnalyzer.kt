@@ -79,7 +79,7 @@ object LocalNoteAnalyzer {
     )
     private val timePrefixRegex = Regex("""(?:^|\s)(?:о|об|в|на)$""", RegexOption.IGNORE_CASE)
 
-    fun analyze(rawText: String, customCategories: List<String> = emptyList()): NoteResponse {
+    fun analyze(rawText: String, customCategories: List<String> = emptyList()): AnalyzedNote {
         val text = rawText.trim()
         val lower = text.lowercase(Locale.ROOT)
 
@@ -87,7 +87,7 @@ object LocalNoteAnalyzer {
         val (formatType, structuredContent) = buildStructuredContent(text, lower)
         val reminder = parseReminder(text, lower, LocalDateTime.now())
 
-        return NoteResponse(
+        return AnalyzedNote(
             title = buildTitle(text),
             category = category,
             priority = detectPriority(text, lower),

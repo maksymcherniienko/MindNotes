@@ -80,6 +80,9 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.activity.viewModels
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.core.content.ContextCompat
 import com.example.mindnotes2.data.local.AppDatabase
 import com.example.mindnotes2.data.local.NoteEntity
@@ -89,44 +92,18 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.io.OutputStreamWriter
 import java.net.ConnectException
-import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
-import java.net.URL
 import java.net.UnknownHostException
 import java.text.SimpleDateFormat
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.LocalTime
-import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Collections
 import java.util.Date
 import java.util.Locale
 import com.example.mindnotes2.ui.theme.MindNotes2Theme
-
-// Модель відповіді від нашого FastAPI бекенду
-data class NoteResponse(
-    val title: String,
-    val category: String,
-    val priority: String = "MEDIUM",
-    val formatType: String,
-    val structuredContent: String,
-    val hasReminder: Boolean,
-    val reminderDatetime: String?,
-    val reasoning: String
-)
-
-// Стани інтерфейсу для форми аналізу
-sealed class UiState {
-    object Idle : UiState()
-    object Loading : UiState()
-    data class Success(val data: NoteResponse, val rawText: String) : UiState()
-    data class Error(val message: String) : UiState()
-}
 
 enum class AppTab {
     CREATE_NOTE,
@@ -480,6 +457,14 @@ fun ReminderEditDialog(
 }
 
 class MainActivity : ComponentActivity() {
+    private val analysisModel by viewModels<AnalysisViewModel> {
+        viewModelFactory {
+            initializer {
+                AnalysisViewModel(AnalyzeNote(NoteRepository(::callBackendApi), NoteRepository(LocalNoteAnalyzer::analyze)))
+            }
+        }
+    }
+
     private val pendingOpenNoteId = mutableLongStateOf(-1L)
     private val pendingRescheduleNoteId = mutableLongStateOf(-1L)
 
@@ -503,6 +488,7 @@ class MainActivity : ComponentActivity() {
                     color = MaterialTheme.colorScheme.background
                 ) {
                     MainScreen(
+                        analysisModel = analysisModel,
                         pendingOpenNoteId = pendingOpenNoteId,
                         pendingRescheduleNoteId = pendingRescheduleNoteId
                     )
@@ -527,6 +513,7 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun MainScreen(
+    analysisModel: AnalysisViewModel,
     pendingOpenNoteId: MutableLongState = mutableLongStateOf(-1L),
     pendingRescheduleNoteId: MutableLongState = mutableLongStateOf(-1L)
 ) {
@@ -575,7 +562,7 @@ fun MainScreen(
     }
 
     var inputText by remember { mutableStateOf(TextFieldValue("")) }
-    var uiState by remember { mutableStateOf<UiState>(UiState.Idle) }
+    val uiState = analysisModel.state
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -647,15 +634,9 @@ fun MainScreen(
         }
     }
 
-    fun noteLengthError(text: String): String? = when (text.codePointCount(0, text.length)) {
-        in 0..2 -> "Введіть щонайменше 3 символи"
-        in 3..2000 -> null
-        else -> "Скоротіть текст до 2000 символів"
-    }
-
     fun validateInput(text: String): Boolean {
         val error = noteLengthError(text) ?: return true
-        uiState = UiState.Error(error)
+        analysisModel.showInputError(error)
         return false
     }
 
@@ -663,26 +644,15 @@ fun MainScreen(
      * Відправка запиту в режимі реального часу (онлайн).
      */
     fun sendOnlineRequest() {
-        val trimmed = inputText.text.trim()
-        if (!validateInput(trimmed)) return
-
-        focusManager.clearFocus()
-        keyboardController?.hide()
-
-        uiState = UiState.Loading
-        scope.launch {
-            try {
-                val result = callBackendApi(trimmed, customCategories.map { it.name })
-                uiState = UiState.Success(result, trimmed)
-                showAppSnackbar("Нотатку успішно опрацьовано бекендом!")
-            } catch (e: Exception) {
-                // Мережа, cold start Render або помилка сервера: аналізуємо локально,
-                // щоб замість екрана помилки відкрити звичайний прев'ю-екран.
-                val fallbackResult = LocalNoteAnalyzer.analyze(trimmed, customCategories.map { it.name })
-                uiState = UiState.Success(fallbackResult, trimmed)
-                showAppSnackbar("Сервер недоступний — нотатку оброблено локально")
-            }
+        if (noteLengthError(inputText.text.trim()) == null) {
+            focusManager.clearFocus()
+            keyboardController?.hide()
         }
+        analysisModel.submit(inputText.text, customCategories.map { it.name })
+    }
+
+    LaunchedEffect(analysisModel) {
+        analysisModel.messages.collect { showAppSnackbar(it) }
     }
 
     /**
@@ -703,7 +673,7 @@ fun MainScreen(
             database.noteDao().insert(pendingEntity)
             withContext(Dispatchers.Main) {
                 inputText = TextFieldValue("")
-                uiState = UiState.Idle
+                analysisModel.reset()
             }
         }
     }
@@ -761,7 +731,7 @@ fun MainScreen(
 
             withContext(Dispatchers.Main) {
                 inputText = TextFieldValue("")
-                uiState = UiState.Idle
+                analysisModel.reset()
                 showAppSnackbar("Нотатку збережено")
             }
         }
@@ -770,7 +740,7 @@ fun MainScreen(
     /**
      * Збереження вже обробленої нотатки (з онлайн-режиму).
      */
-    fun saveNote(data: NoteResponse, rawText: String) {
+    fun saveNote(data: AnalyzedNote, rawText: String) {
         scope.launch(Dispatchers.IO) {
             val entity = NoteEntity(
                 rawText = rawText,
@@ -799,7 +769,7 @@ fun MainScreen(
                 if (entity.hasReminder) {
                     requestReminderPermissionsIfNeeded()
                 }
-                uiState = UiState.Idle
+                analysisModel.reset()
                 inputText = TextFieldValue("")
             }
         }
@@ -827,7 +797,7 @@ fun MainScreen(
                     requestReminderPermissionsIfNeeded()
                 }
                 inputText = TextFieldValue("")
-                uiState = UiState.Idle
+                analysisModel.reset()
                 selectedNote = null
             }
         }
@@ -1057,18 +1027,22 @@ fun MainScreen(
                 // Основна дія: онлайн-аналіз на всю ширину.
                 Button(
                     onClick = {
-                        val analyzeHaptic = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                            HapticFeedbackConstants.CONFIRM
+                        if (uiState is UiState.Loading) {
+                            analysisModel.cancelAnalysis()
+                            focusInputTrigger++
                         } else {
-                            HapticFeedbackConstants.VIRTUAL_KEY
+                            val analyzeHaptic = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                HapticFeedbackConstants.CONFIRM
+                            } else {
+                                HapticFeedbackConstants.VIRTUAL_KEY
+                            }
+                            view.performHapticFeedback(analyzeHaptic)
+                            sendOnlineRequest()
                         }
-                        view.performHapticFeedback(analyzeHaptic)
-                        sendOnlineRequest()
                     },
-                    modifier = Modifier.fillMaxWidth(),
-                    enabled = uiState !is UiState.Loading
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("Аналізувати...")
+                    Text(if (uiState is UiState.Loading) "Відмінити" else "Аналізувати...")
                 }
 
                 Spacer(modifier = Modifier.height(8.dp))
@@ -1149,7 +1123,7 @@ fun MainScreen(
                                         fontSize = 18.sp,
                                         modifier = Modifier.weight(1f)
                                     )
-                                    IconButton(onClick = { uiState = UiState.Idle }) {
+                                    IconButton(onClick = { analysisModel.reset() }) {
                                         Icon(
                                             imageVector = Icons.Default.Close,
                                             contentDescription = "Закрити"
@@ -1181,9 +1155,7 @@ fun MainScreen(
                                     content = state.data.structuredContent,
                                     formatType = state.data.formatType,
                                     onContentChange = { updated ->
-                                        uiState = state.copy(
-                                            data = state.data.copy(structuredContent = updated)
-                                        )
+                                        analysisModel.updatePreview(state.data.copy(structuredContent = updated))
                                     }
                                 )
                                 val reminderDatetime = state.data.reminderDatetime
@@ -1214,12 +1186,10 @@ fun MainScreen(
                                         )
                                         IconButton(
                                             onClick = {
-                                                uiState = state.copy(
-                                                    data = state.data.copy(
+                                                analysisModel.updatePreview(state.data.copy(
                                                         hasReminder = false,
                                                         reminderDatetime = null
-                                                    )
-                                                )
+                                                    ))
                                                 showReminderEditor = false
                                             }
                                         ) {
@@ -1236,19 +1206,15 @@ fun MainScreen(
                                             initialDatetime = reminderDatetime,
                                             onDismiss = { showReminderEditor = false },
                                             onConfirm = { newDatetime ->
-                                                uiState = state.copy(
-                                                    data = state.data.copy(
+                                                analysisModel.updatePreview(state.data.copy(
                                                         reminderDatetime = newDatetime
-                                                    )
-                                                )
+                                                    ))
                                             },
                                             onDeleteReminder = {
-                                                uiState = state.copy(
-                                                    data = state.data.copy(
+                                                analysisModel.updatePreview(state.data.copy(
                                                         hasReminder = false,
                                                         reminderDatetime = null
-                                                    )
-                                                )
+                                                    ))
                                             }
                                         )
                                     }
@@ -1273,21 +1239,17 @@ fun MainScreen(
                                             initialDatetime = defaultReminderDatetime(),
                                             onDismiss = { showReminderEditor = false },
                                             onConfirm = { newDatetime ->
-                                                uiState = state.copy(
-                                                    data = state.data.copy(
+                                                analysisModel.updatePreview(state.data.copy(
                                                         hasReminder = true,
                                                         reminderDatetime = newDatetime
-                                                    )
-                                                )
+                                                    ))
                                                 showReminderEditor = false
                                             },
                                             onDeleteReminder = {
-                                                uiState = state.copy(
-                                                    data = state.data.copy(
+                                                analysisModel.updatePreview(state.data.copy(
                                                         hasReminder = false,
                                                         reminderDatetime = null
-                                                    )
-                                                )
+                                                    ))
                                                 showReminderEditor = false
                                             }
                                         )
@@ -1348,6 +1310,9 @@ fun MainScreen(
                                 color = MaterialTheme.colorScheme.onErrorContainer,
                                 fontSize = 14.sp
                             )
+                            if (state.canRetry) {
+                                TextButton(onClick = analysisModel::retry) { Text("Повторити") }
+                            }
                         }
                     }
                 }
@@ -2957,54 +2922,5 @@ fun getReadableErrorMessage(e: Throwable): String {
                     "Не вдалося отримати відповідь. Будь ласка, спробуйте ще раз."
             }
         }
-    }
-}
-
-// Функція виклику бекенду
-suspend fun callBackendApi(
-    rawText: String,
-    customCategories: List<String> = emptyList()
-): NoteResponse = withContext(Dispatchers.IO) {
-    val url = URL("https://mindnotes-agux.onrender.com/api/v1/notes/analyze")
-    val conn = (url.openConnection() as HttpURLConnection).apply {
-        requestMethod = "POST"
-        setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-        connectTimeout = 5000
-        readTimeout = 15000
-        doOutput = true
-    }
-
-    // Локальні дата/час і часовий пояс пристрою для коректного розрахунку відносних нагадувань.
-    val clientDatetime = LocalDateTime.now()
-        .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
-    val timezone = ZoneId.systemDefault().id
-
-    val body = JSONObject().apply {
-        put("text", rawText)
-        put("client_datetime", clientDatetime)
-        put("timezone", timezone)
-        if (customCategories.isNotEmpty()) {
-            put("custom_categories", JSONArray(customCategories))
-        }
-    }
-    OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(body.toString()) }
-
-    val code = conn.responseCode
-    if (code == HttpURLConnection.HTTP_OK) {
-        val responseStr = BufferedReader(InputStreamReader(conn.inputStream, "UTF-8")).use { it.readText() }
-        val json = JSONObject(responseStr)
-
-        return@withContext NoteResponse(
-            title = json.getString("title"),
-            category = json.getString("category"),
-            priority = json.optString("priority", "MEDIUM"),
-            formatType = json.getString("format_type"),
-            structuredContent = json.getString("structured_content"),
-            hasReminder = json.getBoolean("has_reminder"),
-            reminderDatetime = if (json.isNull("reminder_datetime")) null else json.getString("reminder_datetime"),
-            reasoning = json.getString("reasoning")
-        )
-    } else {
-        throw Exception("Код сервера: $code")
     }
 }

@@ -77,8 +77,8 @@ class NoteDaoTest {
 
     @Test
     fun insertNote_withPriority_persistsCorrectly() = runBlocking {
-        val response = callBackendApi("Терміново доробити реліз")
-        Assert.assertEquals("HIGH", response.priority)
+        val id = noteDao.insert(NoteEntity(title = "Терміново доробити реліз", priority = "HIGH"))
+        Assert.assertEquals("HIGH", noteDao.getNoteById(id)?.priority)
     }
 
     @Test

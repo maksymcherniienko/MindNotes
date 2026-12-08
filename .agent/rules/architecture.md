@@ -22,13 +22,15 @@ description: Архітектура Android/FastAPI, схема Room БД, по�
 - **Backend (`backend/main.py`):** FastAPI + Pydantic DTOs (`NoteAnalyzeRequest`, `NoteAnalyzeResponse`), каскад `google.genai` + резервний `local_analyze`.
 - **Backend entrypoint (`backend/app.py`):** монтує Gradio UI на `/` через `gr.mount_gradio_app(...)`, зберігаючи маршрути FastAPI (`/health`, `/api/v1/notes/analyze`); запуск через `uvicorn` на порту `GRADIO_SERVER_PORT` (типово 7860).
 
+Під час аналізу головного поля кнопка «Відмінити» викликає AnalysisViewModel.cancelAnalysis(). Редактор повертає фокус, зберігає поточний текст і показує снекбар. Мережевий адаптер закриває активне з’єднання, а ViewModel відкидає результат скасованої корутини.
+
 ## Потік даних
 ~~~text
-MainScreen (UiState.Loading)
+MainScreen → AnalysisViewModel → AnalyzeNote → NoteRepository
   └─► POST /api/v1/notes/analyze (Dispatchers.IO, + custom_categories)
         ├─► [GEMINI_API_KEY є] ─► Gemini cascade ─► JSON
         ├─► [Збій / без ключа] ─► backend local_analyze ─► JSON
-        └─► [Мережа / сервер недоступний] ─► LocalNoteAnalyzer (on-device) ─► NoteResponse
+        └─► [Мережа / сервер недоступний] ─► LocalNoteAnalyzer (on-device) ─► AnalyzedNote
   └─► UiState.Success ─► NoteDao.insert (Room v4) ─► ReminderScheduler.scheduleReminder
         └─► Flow ─► MainScreen ("Останні нотатки") / AllNotesScreen (LazyVerticalStaggeredGrid)
 
@@ -40,7 +42,7 @@ ReminderReceiver
 
 ## Активні обмеження та техборг
 - Хардкод продакшн-URL `https://mindnotes-agux.onrender.com/api/v1/notes/analyze` у клієнті (для локального бекенду потрібен `10.0.2.2` або інший хост).
-- Відсутній шар `ViewModel`/`Repository` (виклики мережі та БД через `rememberCoroutineScope` у Composable).
+- Аналіз головного поля використовує ViewModel та інтерфейс репозиторію. Обробка черги та запис у Room залишаються в MainScreen.
 - Монолітний `backend/main.py`; відсутні `pytest`-тести бекенду.
 - `local_analyze` прив'язує час нагадувань лише до `10:00` або `now + 3h`.
 - Часовий пояс залежить від коректності `client_datetime`/`timezone`, які передає клієнт; за відсутності або невалідності використовується `Europe/Kyiv`.
