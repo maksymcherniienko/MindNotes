@@ -5,9 +5,11 @@ import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
-import java.time.ZoneId
+import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.time.format.ResolverStyle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.EmptyCoroutineContext
@@ -19,7 +21,7 @@ suspend fun callBackendApi(
     rawText: String,
     customCategories: List<String> = emptyList()
 ): AnalyzedNote = withContext(Dispatchers.IO) {
-    val url = URL("https://mindnotes-agux.onrender.com/api/v1/notes/analyze")
+    val url = URL(BuildConfig.BACKEND_ANALYZE_URL)
     val conn = (url.openConnection() as HttpURLConnection).apply {
         requestMethod = "POST"
         setRequestProperty("Content-Type", "application/json; charset=UTF-8")
@@ -58,7 +60,7 @@ private fun executeRequest(conn: HttpURLConnection, body: JSONObject): AnalyzedN
         val code = conn.responseCode
         if (code == HttpURLConnection.HTTP_OK) {
             val responseStr = BufferedReader(InputStreamReader(conn.inputStream, "UTF-8")).use { it.readText() }
-            JSONObject(responseStr).toAnalyzedNote()
+            parseAnalyzeResponse(responseStr, body.getString("text"))
         } else {
             throw Exception("Код сервера: $code")
         }
@@ -67,13 +69,138 @@ private fun executeRequest(conn: HttpURLConnection, body: JSONObject): AnalyzedN
     }
 }
 
-private fun JSONObject.toAnalyzedNote() = AnalyzedNote(
-    title = getString("title"),
-    category = getString("category"),
-    priority = optString("priority", "MEDIUM"),
-    formatType = getString("format_type"),
-    structuredContent = getString("structured_content"),
-    hasReminder = getBoolean("has_reminder"),
-    reminderDatetime = if (isNull("reminder_datetime")) null else getString("reminder_datetime"),
-    reasoning = getString("reasoning")
-)
+private val strictDateTimeFormatter = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm")
+    .withResolverStyle(ResolverStyle.STRICT)
+private val strictDateFormatter = DateTimeFormatter.ofPattern("uuuu-MM-dd")
+    .withResolverStyle(ResolverStyle.STRICT)
+
+internal fun parseAnalyzeResponse(
+    responseJson: String,
+    rawText: String,
+    referenceNow: LocalDateTime = LocalDateTime.now()
+): AnalyzedNote {
+    val json = JSONObject(responseJson)
+    val fields = buildMap<String, Any?> {
+        val keys = json.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            put(key, if (json.isNull(key)) null else json.get(key))
+        }
+    }
+    return parseAnalyzeFields(fields, rawText, referenceNow)
+}
+
+internal fun parseAnalyzeFields(
+    fields: Map<String, Any?>,
+    rawText: String,
+    referenceNow: LocalDateTime = LocalDateTime.now()
+): AnalyzedNote {
+    fun requiredString(key: String): String =
+        fields[key] as? String ?: throw IllegalArgumentException("Відсутнє або некоректне поле: $key")
+
+    val title = requiredString("title")
+    val category = requiredString("category")
+    val priority = (fields["priority"] as? String) ?: "MEDIUM"
+    val formatType = requiredString("format_type")
+    val structuredContent = requiredString("structured_content")
+    val hasReminder = fields["has_reminder"] as? Boolean
+        ?: throw IllegalArgumentException("Відсутнє або некоректне поле: has_reminder")
+    val reminderDatetime = when (val raw = fields["reminder_datetime"]) {
+        null -> null
+        is String -> raw
+        else -> throw IllegalArgumentException("Некоректне поле: reminder_datetime")
+    }
+    val reasoning = requiredString("reasoning")
+
+    if (!fields.containsKey("reminder_status")) {
+        // Legacy backend compatibility: verify reminder fields with on-device rules
+        // to guard against silently accepting a legacy default hour.
+        val onDevice = LocalNoteAnalyzer.resolveReminderForText(rawText, referenceNow)
+        val verifiedReady = if (
+            onDevice.status == ReminderStatus.READY &&
+            hasReminder &&
+            !reminderDatetime.isNullOrBlank()
+        ) {
+            val parsed = runCatching { LocalDateTime.parse(reminderDatetime, strictDateTimeFormatter) }.getOrNull()
+            parsed != null && parsed.isAfter(referenceNow)
+        } else {
+            false
+        }
+        return if (verifiedReady) {
+            AnalyzedNote(
+                title = title,
+                category = category,
+                priority = priority,
+                formatType = formatType,
+                structuredContent = structuredContent,
+                hasReminder = true,
+                reminderDatetime = reminderDatetime,
+                reasoning = reasoning,
+                reminderStatus = ReminderStatus.READY,
+                reminderDate = null
+            )
+        } else {
+            AnalyzedNote(
+                title = title,
+                category = category,
+                priority = priority,
+                formatType = formatType,
+                structuredContent = structuredContent,
+                hasReminder = onDevice.hasReminder,
+                reminderDatetime = onDevice.reminderDatetime,
+                reasoning = reasoning,
+                reminderStatus = onDevice.status,
+                reminderDate = onDevice.reminderDate
+            )
+        }
+    }
+
+    val rawStatus = fields["reminder_status"] as? String
+        ?: throw IllegalArgumentException("Невалідне значення reminder_status")
+    val status = ReminderStatus.fromApi(rawStatus)
+        ?: throw IllegalArgumentException("Невідомий reminder_status")
+    val reminderDate = when (val raw = fields["reminder_date"]) {
+        null -> null
+        is String -> raw
+        else -> throw IllegalArgumentException("Некоректне поле: reminder_date")
+    }
+
+    when (status) {
+        ReminderStatus.NONE -> {
+            require(!hasReminder && reminderDatetime == null && reminderDate == null) {
+                "Неузгоджений контракт reminder_status=none"
+            }
+        }
+        ReminderStatus.READY -> {
+            require(hasReminder && !reminderDatetime.isNullOrBlank() && reminderDate == null) {
+                "Неузгоджений контракт reminder_status=ready"
+            }
+            val parsed = LocalDateTime.parse(reminderDatetime, strictDateTimeFormatter)
+            require(parsed.isAfter(referenceNow)) {
+                "reminder_datetime має бути в майбутньому"
+            }
+        }
+        ReminderStatus.NEEDS_TIME -> {
+            require(!hasReminder && reminderDatetime == null && !reminderDate.isNullOrBlank()) {
+                "Неузгоджений контракт reminder_status=needs_time"
+            }
+            val parsedDate = LocalDate.parse(reminderDate, strictDateFormatter)
+            require(!parsedDate.isBefore(referenceNow.toLocalDate())) {
+                "reminder_date не може бути в минулому"
+            }
+        }
+    }
+
+    return AnalyzedNote(
+        title = title,
+        category = category,
+        priority = priority,
+        formatType = formatType,
+        structuredContent = structuredContent,
+        hasReminder = hasReminder,
+        reminderDatetime = reminderDatetime,
+        reasoning = reasoning,
+        reminderStatus = status,
+        reminderDate = reminderDate
+    )
+}

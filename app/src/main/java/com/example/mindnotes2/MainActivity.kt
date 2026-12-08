@@ -743,6 +743,9 @@ fun MainScreen(
      */
     fun saveNote(data: AnalyzedNote, rawText: String) {
         scope.launch(Dispatchers.IO) {
+            val canSchedule = data.reminderStatus == ReminderStatus.READY &&
+                data.hasReminder &&
+                !data.reminderDatetime.isNullOrBlank()
             val entity = NoteEntity(
                 rawText = rawText,
                 status = NoteStatus.COMPLETED,
@@ -751,13 +754,13 @@ fun MainScreen(
                 priority = data.priority,
                 formatType = data.formatType,
                 structuredContent = data.structuredContent,
-                hasReminder = data.hasReminder,
-                reminderDatetime = data.reminderDatetime,
+                hasReminder = canSchedule,
+                reminderDatetime = if (canSchedule) data.reminderDatetime else null,
                 reasoning = data.reasoning
             )
             val insertedId = database.noteDao().insert(entity)
             val reminderDatetime = entity.reminderDatetime
-            if (entity.hasReminder && !reminderDatetime.isNullOrBlank()) {
+            if (canSchedule && !reminderDatetime.isNullOrBlank()) {
                 ReminderScheduler.scheduleReminder(
                     context = context,
                     noteId = insertedId,
@@ -767,7 +770,7 @@ fun MainScreen(
                 )
             }
             withContext(Dispatchers.Main) {
-                if (entity.hasReminder) {
+                if (canSchedule) {
                     requestReminderPermissionsIfNeeded()
                 }
                 analysisModel.reset()
@@ -836,6 +839,9 @@ fun MainScreen(
                 val result = callBackendApi(queryText, customCategories.map { it.name })
 
                 // 3. Стан "Готово": прив'язка результату та збереження в історію
+                val isReadyReminder = result.reminderStatus == ReminderStatus.READY &&
+                    result.hasReminder &&
+                    !result.reminderDatetime.isNullOrBlank()
                 val completedNote = sendingNote.copy(
                     status = NoteStatus.COMPLETED,
                     title = result.title,
@@ -843,14 +849,14 @@ fun MainScreen(
                     priority = result.priority,
                     formatType = result.formatType,
                     structuredContent = result.structuredContent,
-                    hasReminder = result.hasReminder,
-                    reminderDatetime = result.reminderDatetime,
+                    hasReminder = isReadyReminder,
+                    reminderDatetime = if (isReadyReminder) result.reminderDatetime else null,
                     reasoning = result.reasoning
                 )
                 database.noteDao().update(completedNote)
 
                 val reminderDatetime = completedNote.reminderDatetime
-                if (completedNote.hasReminder && !reminderDatetime.isNullOrBlank()) {
+                if (isReadyReminder && !reminderDatetime.isNullOrBlank()) {
                     ReminderScheduler.scheduleReminder(
                         context = context,
                         noteId = completedNote.id,
@@ -861,10 +867,15 @@ fun MainScreen(
                 }
 
                 withContext(Dispatchers.Main) {
-                    if (completedNote.hasReminder) {
+                    if (isReadyReminder) {
                         requestReminderPermissionsIfNeeded()
                     }
-                    showAppSnackbar("Нотатку «${completedNote.title}» успішно опрацьовано бекендом!")
+                    val message = if (result.reminderStatus == ReminderStatus.NEEDS_TIME) {
+                        "Нотатку «${completedNote.title}» збережено без будильника — час можна задати в її деталях"
+                    } else {
+                        "Нотатку «${completedNote.title}» успішно опрацьовано бекендом!"
+                    }
+                    showAppSnackbar(message)
                 }
             } catch (e: Exception) {
                 // 4. Стан "Помилка": локальні дані не втрачаються, залишається для повтору
@@ -1099,8 +1110,11 @@ fun MainScreen(
                         Text("Бекенд обробляє запит через Gemini...")
                     }
                     is UiState.Success -> {
-                        var showReminderEditor by remember(state.data.reminderDatetime) {
+                        var showReminderEditor by remember(state.data.reminderDatetime, state.data.reminderStatus) {
                             mutableStateOf(false)
+                        }
+                        var pendingTimeError by remember(state.data.reminderDate, state.data.reminderStatus) {
+                            mutableStateOf<String?>(null)
                         }
                         val isDarkTheme = isSystemInDarkTheme() ||
                             MaterialTheme.colorScheme.surface.luminance() < 0.5f
@@ -1160,7 +1174,98 @@ fun MainScreen(
                                     }
                                 )
                                 val reminderDatetime = state.data.reminderDatetime
-                                if (state.data.hasReminder && reminderDatetime != null) {
+                                val pendingDate = state.data.reminderDate
+                                if (state.data.reminderStatus == ReminderStatus.NEEDS_TIME && !pendingDate.isNullOrBlank()) {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Card(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        colors = CardDefaults.cardColors(
+                                            containerColor = MaterialTheme.colorScheme.secondaryContainer
+                                        )
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                text = "📅 Дата нагадування: $pendingDate",
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                                            )
+                                            Text(
+                                                text = "О котрій нагадати?",
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                                            )
+                                            pendingTimeError?.let { errorText ->
+                                                Text(
+                                                    text = errorText,
+                                                    color = MaterialTheme.colorScheme.error,
+                                                    fontSize = 13.sp
+                                                )
+                                            }
+                                            OutlinedButton(
+                                                onClick = {
+                                                    val parsedPendingDate = runCatching { LocalDate.parse(pendingDate) }.getOrNull()
+                                                    if (parsedPendingDate == null) {
+                                                        pendingTimeError = "Некоректна дата нагадування. Оберіть дату вручну."
+                                                    } else {
+                                                        val defaultTime = LocalTime.now().plusHours(1).withMinute(0)
+                                                        TimePickerDialog(
+                                                            context,
+                                                            { _, hourOfDay, minute ->
+                                                                val selected = LocalDateTime.of(
+                                                                    parsedPendingDate,
+                                                                    LocalTime.of(hourOfDay, minute)
+                                                                )
+                                                                if (selected.isAfter(LocalDateTime.now())) {
+                                                                    pendingTimeError = null
+                                                                    analysisModel.updatePreview(
+                                                                        state.data.copy(
+                                                                            hasReminder = true,
+                                                                            reminderDatetime = selected.format(reminderDateTimeFormatter),
+                                                                            reminderStatus = ReminderStatus.READY,
+                                                                            reminderDate = null
+                                                                        )
+                                                                    )
+                                                                } else {
+                                                                    pendingTimeError = "Оберіть майбутній час для дати $pendingDate"
+                                                                }
+                                                            },
+                                                            defaultTime.hour,
+                                                            defaultTime.minute,
+                                                            true
+                                                        ).show()
+                                                    }
+                                                },
+                                                modifier = Modifier.fillMaxWidth(),
+                                                border = previewButtonBorder
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Notifications,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(8.dp))
+                                                Text("Обрати час")
+                                            }
+                                            TextButton(
+                                                onClick = {
+                                                    val withoutReminder = state.data.copy(
+                                                        hasReminder = false,
+                                                        reminderDatetime = null,
+                                                        reminderStatus = ReminderStatus.NONE,
+                                                        reminderDate = null
+                                                    )
+                                                    analysisModel.updatePreview(withoutReminder)
+                                                    saveNote(withoutReminder, state.rawText)
+                                                },
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Text("Зберегти без нагадування")
+                                            }
+                                        }
+                                    }
+                                } else if (state.data.hasReminder && reminderDatetime != null) {
                                     val reminderPast = isReminderPast(reminderDatetime)
                                     val reminderColor = if (reminderPast) {
                                         MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f)
@@ -1189,7 +1294,9 @@ fun MainScreen(
                                             onClick = {
                                                 analysisModel.updatePreview(state.data.copy(
                                                         hasReminder = false,
-                                                        reminderDatetime = null
+                                                        reminderDatetime = null,
+                                                        reminderStatus = ReminderStatus.NONE,
+                                                        reminderDate = null
                                                     ))
                                                 showReminderEditor = false
                                             }
@@ -1208,13 +1315,18 @@ fun MainScreen(
                                             onDismiss = { showReminderEditor = false },
                                             onConfirm = { newDatetime ->
                                                 analysisModel.updatePreview(state.data.copy(
-                                                        reminderDatetime = newDatetime
+                                                        hasReminder = true,
+                                                        reminderDatetime = newDatetime,
+                                                        reminderStatus = ReminderStatus.READY,
+                                                        reminderDate = null
                                                     ))
                                             },
                                             onDeleteReminder = {
                                                 analysisModel.updatePreview(state.data.copy(
                                                         hasReminder = false,
-                                                        reminderDatetime = null
+                                                        reminderDatetime = null,
+                                                        reminderStatus = ReminderStatus.NONE,
+                                                        reminderDate = null
                                                     ))
                                             }
                                         )
@@ -1242,14 +1354,18 @@ fun MainScreen(
                                             onConfirm = { newDatetime ->
                                                 analysisModel.updatePreview(state.data.copy(
                                                         hasReminder = true,
-                                                        reminderDatetime = newDatetime
+                                                        reminderDatetime = newDatetime,
+                                                        reminderStatus = ReminderStatus.READY,
+                                                        reminderDate = null
                                                     ))
                                                 showReminderEditor = false
                                             },
                                             onDeleteReminder = {
                                                 analysisModel.updatePreview(state.data.copy(
                                                         hasReminder = false,
-                                                        reminderDatetime = null
+                                                        reminderDatetime = null,
+                                                        reminderStatus = ReminderStatus.NONE,
+                                                        reminderDate = null
                                                     ))
                                                 showReminderEditor = false
                                             }
@@ -1289,7 +1405,13 @@ fun MainScreen(
                                         Text("Змінити")
                                     }
                                     Button(
-                                        onClick = { saveNote(state.data, state.rawText) },
+                                        onClick = {
+                                            if (state.data.reminderStatus == ReminderStatus.NEEDS_TIME) {
+                                                pendingTimeError = "Оберіть час нагадування або натисніть «Зберегти без нагадування»"
+                                            } else {
+                                                saveNote(state.data, state.rawText)
+                                            }
+                                        },
                                         modifier = Modifier.weight(1f)
                                     ) {
                                         Text(text = "💾 Зберегти",

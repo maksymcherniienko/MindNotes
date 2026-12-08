@@ -59,4 +59,22 @@ class AnalyzeNoteTest {
             assertEquals("Scope closed", e.message)
         }
     }
+
+    @Test fun needsTimeOutcomePassesThroughAnalyzeNote() = runBlocking {
+        val pending = AnalyzedNote(
+            title = "Здати звіт",
+            category = "Робота",
+            priority = "MEDIUM",
+            formatType = "CHECKLIST",
+            structuredContent = "- [ ] Здати звіт",
+            hasReminder = false,
+            reminderDatetime = null,
+            reasoning = "Очікує час",
+            reminderStatus = ReminderStatus.NEEDS_TIME,
+            reminderDate = "2026-12-09"
+        )
+        val remote = NoteRepository { _, _ -> pending }
+        val result = AnalyzeNote(remote, unexpected)("Нагадай завтра здати звіт", emptyList())
+        assertEquals(AnalysisOutcome.Ready(pending, "Нагадай завтра здати звіт", false), result)
+    }
 }

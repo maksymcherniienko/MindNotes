@@ -15,6 +15,11 @@ import java.util.Locale
 object LocalNoteAnalyzer {
 
     private val reminderFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+    private val dateOnlyFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd")
+
+    private val reminderIntentTokens = listOf(
+        "нагадай", "нагадати", "нагадайте", "нагадування", "нагадуванням", "не забути", "не забудь"
+    )
 
     private val purchaseKeywords = listOf(
         "купити", "продукти", "магазин", "замовити", "список покупок",
@@ -58,11 +63,16 @@ object LocalNoteAnalyzer {
         "понеділок" to DayOfWeek.MONDAY,
         "вівторок" to DayOfWeek.TUESDAY,
         "середа" to DayOfWeek.WEDNESDAY,
+        "середу" to DayOfWeek.WEDNESDAY,
         "четвер" to DayOfWeek.THURSDAY,
         "п'ятниця" to DayOfWeek.FRIDAY,
+        "п'ятницю" to DayOfWeek.FRIDAY,
         "п’ятниця" to DayOfWeek.FRIDAY,
+        "п’ятницю" to DayOfWeek.FRIDAY,
         "субота" to DayOfWeek.SATURDAY,
-        "неділя" to DayOfWeek.SUNDAY
+        "суботу" to DayOfWeek.SATURDAY,
+        "неділя" to DayOfWeek.SUNDAY,
+        "неділю" to DayOfWeek.SUNDAY
     )
 
     private val wordRegex = Regex("""[\p{L}\p{N}][\p{L}\p{N}'’]*""")
@@ -74,18 +84,25 @@ object LocalNoteAnalyzer {
         RegexOption.IGNORE_CASE
     )
     private val timeHourOnlyRegex = Regex(
-        """(?:о|об)\s*(\d{1,2})(?:\s*год)?\s*""",
+        """(?:о|об)\s*(\d{1,2})(?:\s*год)?(?![\d.:])""",
         RegexOption.IGNORE_CASE
     )
     private val timePrefixRegex = Regex("""(?:^|\s)(?:о|об|в|на)$""", RegexOption.IGNORE_CASE)
 
-    fun analyze(rawText: String, customCategories: List<String> = emptyList()): AnalyzedNote {
+    fun analyze(rawText: String, customCategories: List<String> = emptyList()): AnalyzedNote =
+        analyze(rawText, customCategories, LocalDateTime.now())
+
+    internal fun analyze(
+        rawText: String,
+        customCategories: List<String> = emptyList(),
+        referenceNow: LocalDateTime
+    ): AnalyzedNote {
         val text = rawText.trim()
         val lower = text.lowercase(Locale.ROOT)
 
         val category = detectCategory(lower, customCategories)
         val (formatType, structuredContent) = buildStructuredContent(text, lower)
-        val reminder = parseReminder(text, lower, LocalDateTime.now())
+        val reminder = resolveReminder(text, lower, referenceNow)
 
         return AnalyzedNote(
             title = buildTitle(text),
@@ -93,9 +110,11 @@ object LocalNoteAnalyzer {
             priority = detectPriority(text, lower),
             formatType = formatType,
             structuredContent = structuredContent,
-            hasReminder = reminder != null,
-            reminderDatetime = reminder?.format(reminderFormatter),
-            reasoning = "Офлайн-аналіз виконано локально на пристрої."
+            hasReminder = reminder.hasReminder,
+            reminderDatetime = reminder.reminderDatetime,
+            reasoning = "Офлайн-аналіз виконано локально на пристрої.",
+            reminderStatus = reminder.status,
+            reminderDate = reminder.reminderDate
         )
     }
 
@@ -190,78 +209,171 @@ object LocalNoteAnalyzer {
     private fun containsWord(text: String, word: String): Boolean =
         Regex("""(?<![\p{L}\p{N}])${Regex.escape(word)}(?![\p{L}\p{N}])""").containsMatchIn(text)
 
-    private data class DateResolution(val date: LocalDate, val matchedRange: IntRange? = null)
+    internal data class ReminderResolution(
+        val status: ReminderStatus,
+        val hasReminder: Boolean,
+        val reminderDatetime: String?,
+        val reminderDate: String?
+    )
 
-    private fun parseReminder(text: String, lower: String, now: LocalDateTime): LocalDateTime? {
+    private fun hasReminderIntent(lower: String): Boolean =
+        reminderIntentTokens.any { containsWord(lower, it) }
+
+    internal fun resolveReminderForText(
+        rawText: String,
+        referenceNow: LocalDateTime = LocalDateTime.now()
+    ): ReminderResolution {
+        val text = rawText.trim()
+        return resolveReminder(text, text.lowercase(Locale.ROOT), referenceNow)
+    }
+
+    private fun resolveReminder(text: String, lower: String, now: LocalDateTime): ReminderResolution {
         val minutesMatch = durationMinutesRegex.find(lower)
         if (minutesMatch != null) {
             val minutes = minutesMatch.groupValues[1].toIntOrNull()
-            if (minutes != null) return now.plusMinutes(minutes.toLong())
+            if (minutes != null && minutes > 0) {
+                return ReminderResolution(
+                    status = ReminderStatus.READY,
+                    hasReminder = true,
+                    reminderDatetime = now.plusMinutes(minutes.toLong()).format(reminderFormatter),
+                    reminderDate = null
+                )
+            }
         }
 
         val hoursMatch = durationHoursRegex.find(lower)
         if (hoursMatch != null) {
             val hours = hoursMatch.groupValues[1].toIntOrNull()
-            if (hours != null) return now.plusHours(hours.toLong())
-        }
-
-        val dateResolution = resolveDate(text, lower, now)
-        val matchedRange = dateResolution?.matchedRange
-        val textForTime = if (matchedRange != null) {
-            text.removeRange(matchedRange.first, matchedRange.last + 1)
-        } else {
-            text
-        }
-        val time = resolveTime(textForTime)
-
-        if (dateResolution != null && time != null) {
-            return LocalDateTime.of(dateResolution.date, time)
-        }
-        if (dateResolution != null) {
-            return LocalDateTime.of(dateResolution.date, LocalTime.of(10, 0))
-        }
-        if (time != null) {
-            val todayCandidate = LocalDateTime.of(now.toLocalDate(), time)
-            return if (todayCandidate.isAfter(now)) todayCandidate else todayCandidate.plusDays(1)
-        }
-        return null
-    }
-
-    private fun resolveDate(text: String, lower: String, now: LocalDateTime): DateResolution? {
-        val today = now.toLocalDate()
-
-        if (lower.contains("післязавтра")) return DateResolution(today.plusDays(2))
-        if (lower.contains("завтра")) return DateResolution(today.plusDays(1))
-        if (lower.contains("сьогодні")) return DateResolution(today)
-
-        for ((weekday, dayOfWeek) in weekdayKeywords) {
-            if (containsWord(lower, weekday)) {
-                return DateResolution(today.with(TemporalAdjusters.next(dayOfWeek)))
+            if (hours != null && hours > 0) {
+                return ReminderResolution(
+                    status = ReminderStatus.READY,
+                    hasReminder = true,
+                    reminderDatetime = now.plusHours(hours.toLong()).format(reminderFormatter),
+                    reminderDate = null
+                )
             }
         }
 
-        val match = explicitDateRegex.find(text) ?: return null
-        val prefix = text.substring(0, match.range.first).trimEnd()
-        if (timePrefixRegex.containsMatchIn(prefix)) return null
+        val (foundDates, dateSpans) = extractCandidateDates(text, lower, now.toLocalDate())
+        val textForTime = maskSpans(text, dateSpans)
+        val time = resolveTime(textForTime)
 
-        val day = match.groupValues[1].toIntOrNull() ?: return null
-        val month = match.groupValues[2].toIntOrNull() ?: return null
-        val yearValue = match.groupValues[3]
-        val hasYear = yearValue.isNotEmpty()
-        val year = if (hasYear) yearValue.toIntOrNull() ?: return null else today.year
-
-        val parsedDate = try {
-            LocalDate.of(year, month, day)
-        } catch (_: Exception) {
-            null
-        } ?: return null
-
-        val resolvedDate = if (!hasYear && parsedDate.isBefore(today)) {
-            parsedDate.plusYears(1)
-        } else {
-            parsedDate
+        if (foundDates.size > 1) {
+            return ReminderResolution(ReminderStatus.NONE, false, null, null)
         }
-        return DateResolution(resolvedDate, match.range)
+
+        if (foundDates.size == 1 && time != null) {
+            val target = LocalDateTime.of(foundDates.first(), time)
+            return if (target.isAfter(now)) {
+                ReminderResolution(
+                    status = ReminderStatus.READY,
+                    hasReminder = true,
+                    reminderDatetime = target.format(reminderFormatter),
+                    reminderDate = null
+                )
+            } else {
+                ReminderResolution(ReminderStatus.NONE, false, null, null)
+            }
+        }
+
+        if (foundDates.isEmpty() && time != null) {
+            val todayCandidate = LocalDateTime.of(now.toLocalDate(), time)
+            val target = if (todayCandidate.isAfter(now)) todayCandidate else todayCandidate.plusDays(1)
+            return ReminderResolution(
+                status = ReminderStatus.READY,
+                hasReminder = true,
+                reminderDatetime = target.format(reminderFormatter),
+                reminderDate = null
+            )
+        }
+
+        if (foundDates.size == 1 && time == null) {
+            val resolvedDate = foundDates.first()
+            if (hasReminderIntent(lower) && !resolvedDate.isBefore(now.toLocalDate())) {
+                return ReminderResolution(
+                    status = ReminderStatus.NEEDS_TIME,
+                    hasReminder = false,
+                    reminderDatetime = null,
+                    reminderDate = resolvedDate.format(dateOnlyFormatter)
+                )
+            }
+            return ReminderResolution(ReminderStatus.NONE, false, null, null)
+        }
+
+        return ReminderResolution(ReminderStatus.NONE, false, null, null)
+    }
+
+    private fun extractCandidateDates(
+        text: String,
+        lower: String,
+        today: LocalDate
+    ): Pair<List<LocalDate>, List<IntRange>> {
+        val foundDates = mutableListOf<LocalDate>()
+        val dateSpans = mutableListOf<IntRange>()
+
+        var cleanedForRelative = lower
+        if (containsWord(cleanedForRelative, "післязавтра")) {
+            foundDates.add(today.plusDays(2))
+            cleanedForRelative = cleanedForRelative.replace(
+                Regex("""(?<![\p{L}\p{N}])післязавтра(?![\p{L}\p{N}])"""),
+                " "
+            )
+        }
+        if (containsWord(cleanedForRelative, "завтра")) {
+            foundDates.add(today.plusDays(1))
+        }
+        if (containsWord(cleanedForRelative, "сьогодні")) {
+            foundDates.add(today)
+        }
+
+        for ((weekday, dayOfWeek) in weekdayKeywords) {
+            if (containsWord(lower, weekday)) {
+                val candidate = today.with(TemporalAdjusters.next(dayOfWeek))
+                if (candidate !in foundDates) {
+                    foundDates.add(candidate)
+                }
+            }
+        }
+
+        for (match in explicitDateRegex.findAll(text)) {
+            val prefix = text.substring(0, match.range.first).trimEnd()
+            if (timePrefixRegex.containsMatchIn(prefix)) continue
+
+            val day = match.groupValues[1].toIntOrNull() ?: continue
+            val month = match.groupValues[2].toIntOrNull() ?: continue
+            val yearValue = match.groupValues[3]
+            val hasYear = yearValue.isNotEmpty()
+            val year = if (hasYear) yearValue.toIntOrNull() ?: continue else today.year
+
+            val parsedDate = try {
+                LocalDate.of(year, month, day)
+            } catch (_: Exception) {
+                null
+            } ?: continue
+
+            val resolvedDate = if (!hasYear && parsedDate.isBefore(today)) {
+                parsedDate.plusYears(1)
+            } else {
+                parsedDate
+            }
+            dateSpans.add(match.range)
+            if (resolvedDate !in foundDates) {
+                foundDates.add(resolvedDate)
+            }
+        }
+
+        return foundDates to dateSpans
+    }
+
+    private fun maskSpans(text: String, spans: List<IntRange>): String {
+        if (spans.isEmpty()) return text
+        val chars = text.toCharArray()
+        for (span in spans) {
+            for (i in span) {
+                if (i in chars.indices) chars[i] = ' '
+            }
+        }
+        return String(chars)
     }
 
     private fun resolveTime(text: String): LocalTime? {

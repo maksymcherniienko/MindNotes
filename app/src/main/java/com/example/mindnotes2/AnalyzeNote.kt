@@ -2,6 +2,21 @@ package com.example.mindnotes2
 
 import kotlinx.coroutines.CancellationException
 
+enum class ReminderStatus {
+    NONE,
+    READY,
+    NEEDS_TIME;
+
+    companion object {
+        fun fromApi(value: String): ReminderStatus? = when (value) {
+            "none" -> NONE
+            "ready" -> READY
+            "needs_time" -> NEEDS_TIME
+            else -> null
+        }
+    }
+}
+
 data class AnalyzedNote(
     val title: String,
     val category: String,
@@ -10,7 +25,13 @@ data class AnalyzedNote(
     val structuredContent: String,
     val hasReminder: Boolean,
     val reminderDatetime: String?,
-    val reasoning: String
+    val reasoning: String,
+    val reminderStatus: ReminderStatus = if (hasReminder && !reminderDatetime.isNullOrBlank()) {
+        ReminderStatus.READY
+    } else {
+        ReminderStatus.NONE
+    },
+    val reminderDate: String? = null
 )
 
 fun noteLengthError(text: String): String? = when (text.codePointCount(0, text.length)) {

@@ -21,7 +21,18 @@ android {
     }
 
     buildTypes {
+        debug {
+            val debugBackendUrl = (project.findProperty("MINDNOTES_DEBUG_BACKEND_URL") as String?)
+                ?.takeIf { it.isNotBlank() }
+                ?: "https://mindnotes-agux.onrender.com/api/v1/notes/analyze"
+            buildConfigField("String", "BACKEND_ANALYZE_URL", "\"$debugBackendUrl\"")
+        }
         release {
+            buildConfigField(
+                "String",
+                "BACKEND_ANALYZE_URL",
+                "\"https://mindnotes-agux.onrender.com/api/v1/notes/analyze\""
+            )
             optimization {
                 enable = false
             }
@@ -33,6 +44,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 

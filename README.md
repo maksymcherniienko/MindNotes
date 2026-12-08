@@ -4,7 +4,7 @@
 
 > **Архітектурна концепція:** *«Користувач пише, AI структурує, користувач підтверджує та зберігає»*.
 
-Лабораторна № 5, варіант А. Під час аналізу головного поля кнопка «Відмінити» повертає текст у редактор. Для перевірки запустіть `./gradlew testDebugUnitTest`, а на підключеному емуляторі — Android-тести з розділу нижче. Введіть синтетичну нотатку, запустіть аналіз, скасуйте його й повторіть із виправленим текстом.
+Лабораторна № 6, варіант А (розширення аналізу нагадувань). MindNotes2 розрізняє повне нагадування (`ready`), запит нагадування з датою без часу (`needs_time` → запит у прев'ю `«О котрій нагадати?»` з вибором часу або збереженням без нагадування) та звичайну нотатку зі згадкою дати (`none`). Попередній функціонал Лабораторної № 5 (скасування активного аналізу з головного поля) збережено.
 
 Джерело моделі — Google Gemini API через серверний SDK Google Gen AI. Для реального AI-аналізу потрібні мережа, чинний серверний GEMINI_API_KEY і доступна квота моделі. Передавайте ключ через змінну середовища або секрет хостингу. Ключ не потрібен Android-клієнту, локальному аналізатору та автономним тестам.
 
@@ -16,7 +16,7 @@
 * **Автоматична категоризація та пріоритизація:** Визначення категорії, лаконічного заголовка та рівня важливості (`HIGH`, `MEDIUM`, `LOW`).
 * **Власні категорії («теми»):** Створення, перейменування та видалення користувацьких категорій із вибором іконок (`material-icons-core`), синхронізованим дворядковим скролом та пріоритетом під час AI-аналізу.
 * **Розумне структурування:** Інтерактивні чеклісти зі спрощеним скороченням `-- ` (сумісним із `- [ ] `) та автопродовженням списку на Enter.
-* **Виявлення дедлайнів і push-дії:** Розпізнавання відносного часу («завтра о 15:00», «у п'ятницю») у формат `YYYY-MM-DD HH:MM`, локальні нагадування з кнопками швидких дій **`+10 хв`** та **`Інший час`**.
+* **Виявлення дедлайнів, уточнення часу і push-дії:** Розпізнавання відносного часу («завтра о 15:30», «через 30 хвилин») у формат `YYYY-MM-DD HH:MM` (`reminder_status="ready"`), запитів без години («Нагадай завтра здати звіт» → `reminder_status="needs_time"`, `reminder_date="YYYY-MM-DD"` із діалогом вибору часу без вигадування години за замовчуванням) та звичайних нотаток із датою (`reminder_status="none"`). Локальні нагадування з кнопками швидких дій **`+10 хв`** та **`Інший час`**.
 * **Локальне сховище (Room SQLite v4):** Збереження нотаток на пристрої, відстеження часу редагування (`updatedAt`), пошук, сітка `LazyVerticalStaggeredGrid` та пакетне видалення.
 * **Відмовостійкість (Fallback Engine):** Каскад моделей Gemini на бекенді з переходом на `local_analyze`, а при недоступності сервера/мережі — локальний аналізатор `LocalNoteAnalyzer` на пристрої.
 * **Продуманий UI:** Українська локалізація (Material 3), портретна фіксація екрана, приховування нижньої навігації при відкритій клавіатурі, висококонтрастні рамки у темній темі та дворівневий тактильний відгук.
@@ -78,10 +78,28 @@ MindNotes2/
 
 ---
 
-## 🌐 API Ендпоінти
+## 🌐 API Ендпоінти та контракт
 
 * `GET /health` — перевірка доступності сервісу (`200 OK`).
-* `POST /api/v1/notes/analyze` — аналіз тексту нотатки. Приймає `text` (3–2000 символів), опційні `client_datetime` (`YYYY-MM-DD HH:MM`), `timezone` (IANA, напр. `Europe/Kyiv`) та `custom_categories` (`List[str]`, пріоритетний вибір користувацьких тем). Повертає структурований JSON (`title`, `category`, `priority`, `format_type`, `structured_content`, `has_reminder`, `reminder_datetime`, `reasoning`).
+* `POST /api/v1/notes/analyze` — аналіз тексту нотатки. Приймає `text` (3–2000 символів), опційні `client_datetime` (`YYYY-MM-DD HH:MM`), `timezone` (IANA, напр. `Europe/Kyiv`) та `custom_categories` (`List[str]`, до 50 значень). Повертає `title`, `category`, `priority`, `format_type`, `structured_content`, `has_reminder`, `reminder_datetime`, `reminder_status` (`"none"` | `"ready"` | `"needs_time"`), `reminder_date` (`YYYY-MM-DD` або `null`), `reasoning`.
+
+| `reminder_status` | `has_reminder` | `reminder_datetime` | `reminder_date` | Приклад вводу |
+|---|---|---|---|---|
+| `none` | `false` | `null` | `null` | «Завтра вихідний» |
+| `ready` | `true` | `YYYY-MM-DD HH:MM` | `null` | «Нагадай завтра о 15:30 здати звіт» |
+| `needs_time` | `false` | `null` | `YYYY-MM-DD` | «Нагадай завтра здати звіт» |
+
+### Потік даних аналізу нотатки
+```text
+MainScreen → AnalysisViewModel → AnalyzeNote → RemoteNoteAnalysis (POST /api/v1/notes/analyze)
+  ├─► [GEMINI_API_KEY є] → Gemini cascade (60s/модель, 90s бюджет; клієнт: 5s connect / 15s read)
+  │     └─► validate_and_build_response → JSON (none / ready / needs_time)
+  ├─► [Немає ключа / збій] → backend local_analyze(reference_now) → JSON (none / ready / needs_time)
+  └─► [Мережа недоступна] → Android LocalNoteAnalyzer(referenceNow) → AnalyzedNote
+        ├─► ready → прев'ю з датою/часом → Save → Room + ReminderScheduler
+        ├─► needs_time → «О котрій нагадати?» → TimePickerDialog (ready) або «Зберегти без нагадування» (none)
+        └─► none → звичайне прев'ю → Save → Room (без будильника)
+```
 
 ---
 
@@ -115,13 +133,25 @@ MindNotes2/
    ```bash
    ./gradlew installDebug
    ```
+   Для локальної E2E-перевірки з оновленим FastAPI-бекендом на емуляторі (debug-збірка):
+   ```bash
+   ./gradlew installDebug -PMINDNOTES_DEBUG_BACKEND_URL=http://10.0.2.2:8000/api/v1/notes/analyze
+   ```
 
 ### 3. Запуск тестів
-* **Інструментальні тести Room DB (`NoteDaoTest`):**
+* **Backend unit/API тести (`pytest`):**
+  ```bash
+  pytest backend/tests/test_reminder_analysis.py -v
+  ```
+* **Android JVM unit-тести та збірка:**
+  ```bash
+  ./gradlew :app:testDebugUnitTest :app:assembleDebug
+  ```
+* **Інструментальні тести (`NoteDaoTest`, `MainFieldAnalysisTest`):**
   * В Android Studio: правий клік на `app/src/androidTest/java/.../NoteDaoTest.kt` $\to$ **Run 'NoteDaoTest'**.
   * Або через термінал:
     ```bash
-    ./gradlew connectedDebugAndroidTest
+    ./gradlew :app:connectedDebugAndroidTest
     ```
 * **Перевірка доступності сервера (Healthcheck):**
   * Локальний FastAPI (`uvicorn main:app`):

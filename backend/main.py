@@ -4,11 +4,11 @@ import json
 import ssl
 import time
 import asyncio
-from datetime import datetime
-from typing import Optional, List
+from datetime import date, datetime, timedelta
+from typing import Literal, Optional, List
 from zoneinfo import ZoneInfo
 from fastapi import FastAPI, HTTPException, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
@@ -56,7 +56,30 @@ class NoteAnalyzeResponse(BaseModel):
     structured_content: str
     has_reminder: bool
     reminder_datetime: Optional[str] = None
+    reminder_status: Literal["none", "ready", "needs_time"] = "none"
+    reminder_date: Optional[str] = None
     reasoning: str
+
+    @model_validator(mode="after")
+    def validate_reminder_contract(self) -> "NoteAnalyzeResponse":
+        if self.reminder_status == "none":
+            if self.has_reminder or self.reminder_datetime is not None or self.reminder_date is not None:
+                raise ValueError("reminder_status='none' вимагає has_reminder=False, reminder_datetime=None, reminder_date=None")
+        elif self.reminder_status == "ready":
+            if not self.has_reminder or not self.reminder_datetime or self.reminder_date is not None:
+                raise ValueError("reminder_status='ready' вимагає has_reminder=True, валідний reminder_datetime та reminder_date=None")
+            try:
+                datetime.strptime(self.reminder_datetime, "%Y-%m-%d %H:%M")
+            except ValueError as exc:
+                raise ValueError("reminder_datetime має бути реальною датою у форматі YYYY-MM-DD HH:MM") from exc
+        elif self.reminder_status == "needs_time":
+            if self.has_reminder or self.reminder_datetime is not None or not self.reminder_date:
+                raise ValueError("reminder_status='needs_time' вимагає has_reminder=False, reminder_datetime=None та валідний reminder_date")
+            try:
+                datetime.strptime(self.reminder_date, "%Y-%m-%d")
+            except ValueError as exc:
+                raise ValueError("reminder_date має бути реальною датою у форматі YYYY-MM-DD") from exc
+        return self
 
 
 # --- Fallback NLP функція (офлайн/без API ключа) ---
@@ -84,11 +107,172 @@ def resolve_reference_now(client_datetime: Optional[str], timezone_name: Optiona
     return datetime.now(ZoneInfo("Europe/Kyiv"))
 
 
+_REMINDER_INTENT_TOKENS = (
+    "нагадай", "нагадати", "нагадайте", "нагадування", "нагадуванням", "не забути", "не забудь"
+)
+_WEEKDAYS_UK = {
+    "понеділок": 0,
+    "вівторок": 1,
+    "середа": 2,
+    "середу": 2,
+    "четвер": 3,
+    "п'ятниця": 4,
+    "п'ятницю": 4,
+    "п’ятниця": 4,
+    "п’ятницю": 4,
+    "субота": 5,
+    "суботу": 5,
+    "неділя": 6,
+    "неділю": 6,
+}
+_DURATION_MINUTES_RE = re.compile(r"через\s+(\d+)\s+(?:хв|хвилин[аиу]?|хвилину)")
+_DURATION_HOURS_RE = re.compile(r"через\s+(\d+)\s+(?:год|годин[аиу]?|годину)")
+_EXPLICIT_DATE_RE = re.compile(r"(?<![\d.])(\d{1,2})\.(\d{1,2})(?:\.(\d{4}))?(?![\d.])")
+_TIME_WITH_MINUTES_RE = re.compile(r"(?:о|об|в|на)?\s*(\d{1,2})[:.](\d{2})", re.IGNORECASE)
+_TIME_HOUR_ONLY_RE = re.compile(r"(?:о|об)\s*(\d{1,2})(?:\s*год)?(?![\d.:])", re.IGNORECASE)
+_TIME_PREFIX_RE = re.compile(r"(?:^|\s)(?:о|об|в|на)$", re.IGNORECASE)
+
+
+def _has_reminder_intent(lower_text: str) -> bool:
+    return any(
+        re.search(rf"(?<![^\W\d_]){re.escape(token)}(?![^\W\d_])", lower_text, re.UNICODE)
+        for token in _REMINDER_INTENT_TOKENS
+    )
+
+
+def _next_weekday(today: date, target_weekday: int) -> date:
+    days_ahead = (target_weekday - today.weekday()) % 7
+    if days_ahead == 0:
+        days_ahead = 7
+    return today + timedelta(days=days_ahead)
+
+
+def _extract_candidate_dates(text: str, lower_text: str, today: date) -> tuple[list[date], list[tuple[int, int]]]:
+    """Повертає список унікальних розпізнаних дат та span-и числових дат для виключення з пошуку часу."""
+    found_dates: list[date] = []
+    date_spans: list[tuple[int, int]] = []
+
+    cleaned_for_relative = lower_text
+    if re.search(r"(?<![^\W\d_])післязавтра(?![^\W\d_])", cleaned_for_relative, re.UNICODE):
+        found_dates.append(today + timedelta(days=2))
+        cleaned_for_relative = re.sub(r"(?<![^\W\d_])післязавтра(?![^\W\d_])", " ", cleaned_for_relative, flags=re.UNICODE)
+    if re.search(r"(?<![^\W\d_])завтра(?![^\W\d_])", cleaned_for_relative, re.UNICODE):
+        found_dates.append(today + timedelta(days=1))
+    if re.search(r"(?<![^\W\d_])сьогодні(?![^\W\d_])", cleaned_for_relative, re.UNICODE):
+        found_dates.append(today)
+
+    for weekday_word, weekday_idx in _WEEKDAYS_UK.items():
+        if re.search(rf"(?<![^\W\d_]){re.escape(weekday_word)}(?![^\W\d_])", lower_text, re.UNICODE):
+            candidate = _next_weekday(today, weekday_idx)
+            if candidate not in found_dates:
+                found_dates.append(candidate)
+
+    for match in _EXPLICIT_DATE_RE.finditer(text):
+        prefix = text[:match.start()].rstrip()
+        if _TIME_PREFIX_RE.search(prefix):
+            continue
+        day_val = int(match.group(1))
+        month_val = int(match.group(2))
+        year_str = match.group(3)
+        has_year = bool(year_str)
+        year_val = int(year_str) if has_year else today.year
+        try:
+            parsed_date = date(year_val, month_val, day_val)
+        except ValueError:
+            continue
+        if not has_year and parsed_date < today:
+            parsed_date = date(year_val + 1, month_val, day_val)
+        date_spans.append(match.span())
+        if parsed_date not in found_dates:
+            found_dates.append(parsed_date)
+
+    return found_dates, date_spans
+
+
+def _extract_time_from_text(text: str, date_spans: list[tuple[int, int]]) -> Optional[tuple[int, int]]:
+    masked = text
+    for start, end in sorted(date_spans, reverse=True):
+        masked = masked[:start] + (" " * (end - start)) + masked[end:]
+
+    for match in _TIME_WITH_MINUTES_RE.finditer(masked):
+        hour, minute = int(match.group(1)), int(match.group(2))
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            return hour, minute
+
+    for match in _TIME_HOUR_ONLY_RE.finditer(masked):
+        hour = int(match.group(1))
+        if 0 <= hour <= 23:
+            return hour, 0
+
+    return None
+
+
+def _resolve_local_reminder(
+    text: str,
+    lower_text: str,
+    reference_now: datetime,
+) -> tuple[str, bool, Optional[str], Optional[str]]:
+    """Розпізнає нагадування за єдиним контрактом (reminder_status, has_reminder, reminder_datetime, reminder_date)."""
+    ref_naive = reference_now.replace(tzinfo=None)
+
+    minutes_match = _DURATION_MINUTES_RE.search(lower_text)
+    if minutes_match:
+        minutes = int(minutes_match.group(1))
+        if minutes > 0:
+            target = ref_naive + timedelta(minutes=minutes)
+            return "ready", True, target.strftime("%Y-%m-%d %H:%M"), None
+
+    hours_match = _DURATION_HOURS_RE.search(lower_text)
+    if hours_match:
+        hours = int(hours_match.group(1))
+        if hours > 0:
+            target = ref_naive + timedelta(hours=hours)
+            return "ready", True, target.strftime("%Y-%m-%d %H:%M"), None
+
+    found_dates, date_spans = _extract_candidate_dates(text, lower_text, ref_naive.date())
+    parsed_time = _extract_time_from_text(text, date_spans)
+
+    if len(found_dates) > 1:
+        return "none", False, None, None
+
+    if len(found_dates) == 1 and parsed_time is not None:
+        target = datetime(
+            found_dates[0].year,
+            found_dates[0].month,
+            found_dates[0].day,
+            parsed_time[0],
+            parsed_time[1],
+        )
+        if target > ref_naive:
+            return "ready", True, target.strftime("%Y-%m-%d %H:%M"), None
+        return "none", False, None, None
+
+    if len(found_dates) == 0 and parsed_time is not None:
+        today_candidate = datetime(
+            ref_naive.year,
+            ref_naive.month,
+            ref_naive.day,
+            parsed_time[0],
+            parsed_time[1],
+        )
+        target = today_candidate if today_candidate > ref_naive else today_candidate + timedelta(days=1)
+        return "ready", True, target.strftime("%Y-%m-%d %H:%M"), None
+
+    if len(found_dates) == 1 and parsed_time is None:
+        if _has_reminder_intent(lower_text) and found_dates[0] >= ref_naive.date():
+            return "needs_time", False, None, found_dates[0].strftime("%Y-%m-%d")
+        return "none", False, None, None
+
+    return "none", False, None, None
+
+
 def local_analyze(
     text: str,
     custom_categories: Optional[List[str]] = None,
+    reference_now: Optional[datetime] = None,
 ) -> NoteAnalyzeResponse:
     lower = text.lower()
+    ref_now = reference_now or resolve_reference_now(None, None)
 
     # Визначення категорії
     category = "Особисте"
@@ -106,7 +290,7 @@ def local_analyze(
         category = "Покупки"
     elif any(w in lower for w in ["лабораторн", "пара", "універ", "викладач", "сесія", "іспит"]):
         category = "Навчання"
-    elif any(w in lower for w in ["проєкт", "мітинг", "зустріч", "дедлайн", "робота"]):
+    elif any(w in lower for w in ["проєкт", "мітинг", "зустріч", "дедлайн", "робота", "звіт"]):
         category = "Робота"
     elif any(w in lower for w in ["тренування", "зал", "лікар", "аптека"]):
         category = "Здоров'я"
@@ -127,6 +311,9 @@ def local_analyze(
         structured_content = text.strip()
 
     title = " ".join(text.split()[:4]).capitalize()
+    reminder_status, has_reminder, reminder_datetime, reminder_date = _resolve_local_reminder(
+        text, lower, ref_now
+    )
 
     return NoteAnalyzeResponse(
         title=title,
@@ -134,8 +321,10 @@ def local_analyze(
         priority="HIGH" if any(w in lower for w in ["терміново", "важливо", "дедлайн", "аварійно", "негайно"]) else ("LOW" if category == "Покупки" else "MEDIUM"),
         format_type=format_type,
         structured_content=structured_content,
-        has_reminder=False,
-        reminder_datetime=None,
+        has_reminder=has_reminder,
+        reminder_datetime=reminder_datetime,
+        reminder_status=reminder_status,
+        reminder_date=reminder_date,
         reasoning="Оброблено локальним евристичним рушієм бекенду"
     )
 
@@ -184,29 +373,31 @@ def _is_non_transient_gemini_error(exc: Exception) -> bool:
     return False
 
 
-@app.post("/api/v1/notes/analyze", response_model=NoteAnalyzeResponse, status_code=status.HTTP_200_OK)
-async def analyze_note(request: NoteAnalyzeRequest):
-    """Основний ендпоінт для структурування нотатки через AI"""
+def prepare_analysis_input(request: NoteAnalyzeRequest) -> tuple[str, list[str], datetime]:
+    """Валідує вхідний текст, нормалізує користувацькі категорії та визначає опорний час."""
     clean_text = request.text.strip()
     if not clean_text:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Текст нотатки не може бути порожнім"
         )
-
-    api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
     custom_categories = [
         name.strip()
         for name in (request.custom_categories or [])
         if name and name.strip()
     ][:50]
-    if not api_key:
-        # Fallback якщо ключ не налаштовано
-        return local_analyze(clean_text, custom_categories)
-
     reference_now = resolve_reference_now(request.client_datetime, request.timezone)
-    now_str = reference_now.strftime("%Y-%m-%d %H:%M (%A)")
+    return clean_text, custom_categories, reference_now
 
+
+def build_analysis_prompt(
+    clean_text: str,
+    reference_now: datetime,
+    timezone_name: Optional[str],
+    custom_categories: list[str],
+) -> str:
+    """Формує інструкцію для Gemini з контрактом статусів нагадування."""
+    now_str = reference_now.strftime("%Y-%m-%d %H:%M (%A)")
     custom_categories_hint = ""
     if custom_categories:
         custom_categories_hint = (
@@ -216,24 +407,36 @@ async def analyze_note(request: NoteAnalyzeRequest):
             "інакше використовуй базову категорію."
         )
 
-    prompt = f"""
+    return f"""
         Ти — аналізатор нотаток.
-        Поточний реальний час та дата на пристрої користувача: {now_str} (часовий пояс: {request.timezone or "Europe/Kyiv"}).
-        Усі відносні дати ("завтра", "у п'ятницю", "післязавтра", "через 2 години") розраховуй виключно відносно цієї поточної дати!
+        Поточний реальний час та дата на пристрої користувача: {now_str} (часовий пояс: {timezone_name or "Europe/Kyiv"}).
+        Усі відносні дати ("завтра", "у п'ятницю", "післязавтра", "через 30 хвилин") розраховуй виключно відносно цієї поточної дати!
         {custom_categories_hint}
 
         Оброби цей текст:
         "{clean_text}"
 
         Правила вибору категорії (category — суворий пріоритет):
-        - ПРІОРИТЕТ 1 (Користувацькі категорії): Спочатку обов'язково перевір, чи підходить текст нотатки за змістом або темою до однієї з користувацьких категорій (якщо вони передані вище). Якщо є хоча б дотичний тематичний зв'язок — ОБОВ'ЯЗКОВО обирай користувацьку категорію, навіть якщо нотатка одночасно підходить під вбудовану (наприклад, покупки, задачі чи плани по цій темі).
+        - ПРІОРИТЕТ 1 (Користувацькі категорії): Спочатку обов'язково перевір, чи підходить текст нотатки за змістом або темою до однієї з користувацьких категорій (якщо вони передані вище). Якщо є хоча б дотичний тематичний зв'язок — ОБОВ'ЯЗКОВО обирай користувацьку категорію, навіть якщо нотатка одночасно підходить під вбудовану.
         - ПРІОРИТЕТ 2 (Вбудовані категорії): Обирай одну зі стандартних категорій ("Навчання", "Робота", "Покупки", "Особисте", "Плани", "Здоров'я") ТІЛЬКИ тоді, коли користувацьких категорій немає або жодна з них не стосується змісту нотатки.
         - Повертай точну назву обраної категорії без зміни регістру чи слів.
 
         Правила форматування (format_type та structured_content):
-        - Використовуй format_type = "CHECKLIST" (кожен пункт з нового рядка у форматі `- [ ] <пункт>`) не лише для покупок, а й завжди, коли текст містить задачі, завдання, справи, плани, to-do, робочі/навчальні кроки або кілька дій, які можна виконати й відмітити.
-        - Використовуй format_type = "TEXT" лише для оповідних думок, ідей або поодиноких недієвих тверджень.
-        - Використовуй format_type = "BULLET_LIST" лише для довідкових списків без дій, які не потрібно відмічати як виконані.
+        - Використовуй format_type = "CHECKLIST" (кожен пункт з нового рядка у форматі `- [ ] <пункт>`) для покупок, задач, завдань, справ, планів, to-do, робочих/навчальних кроків або дій, які можна виконати.
+        - Використовуй format_type = "TEXT" для оповідних думок, ідей або поодиноких недієвих тверджень.
+        - Використовуй format_type = "BULLET_LIST" для довідкових списків без дій.
+
+        Правила визначення нагадування (СУВОРИЙ КОНТРАКТ):
+        - НІКОЛИ не вигадуй час за замовчуванням (наприклад 09:00 чи 10:00), якщо користувач не вказав годину або відносну тривалість!
+        - "ready": є намір нагадування/запланованої дії І є точний майбутній час або повна відносна тривалість ("о 15:30", "через 30 хвилин"). Тоді: reminder_status="ready", has_reminder=true, reminder_datetime="YYYY-MM-DD HH:MM", reminder_date=null.
+        - "needs_time": є чіткий запит нагадування ("Нагадай...", "Нагадати...", "Постав нагадування...") і одна зрозуміла дата, але БЕЗ часу. Тоді: reminder_status="needs_time", has_reminder=false, reminder_datetime=null, reminder_date="YYYY-MM-DD".
+        - "none": звичайна нотатка (навіть якщо згадано дату, напр. "Завтра вихідний", "15.12 день народження у друга"), або запит нагадування без дати / з суперечливими датами. Тоді: reminder_status="none", has_reminder=false, reminder_datetime=null, reminder_date=null.
+
+        Приклади:
+        1) "Завтра вихідний" -> reminder_status="none", has_reminder=false, reminder_datetime=null, reminder_date=null.
+        2) "Нагадай завтра здати звіт" -> reminder_status="needs_time", has_reminder=false, reminder_datetime=null, reminder_date="YYYY-MM-DD" (завтрашня дата).
+        3) "Нагадай завтра о 15:30 здати звіт" -> reminder_status="ready", has_reminder=true, reminder_datetime="YYYY-MM-DD 15:30", reminder_date=null.
+        4) "Через 30 хвилин випити воду" -> reminder_status="ready", has_reminder=true, reminder_datetime="YYYY-MM-DD HH:MM" (+30 хв), reminder_date=null.
 
         Поверни JSON строго у такій структурі:
         {{
@@ -244,17 +447,49 @@ async def analyze_note(request: NoteAnalyzeRequest):
             "structured_content": "відформатований текст списком або абзацами",
             "has_reminder": true чи false,
             "reminder_datetime": "YYYY-MM-DD HH:MM" або null,
+            "reminder_status": "none" | "ready" | "needs_time",
+            "reminder_date": "YYYY-MM-DD" або null,
             "reasoning": "коротке пояснення українською мовою"
         }}
         """
 
+
+def validate_and_build_response(
+    data: dict,
+    reference_now: datetime,
+    allowed_categories: set[str],
+) -> NoteAnalyzeResponse:
+    """Перевіряє відповідь моделі на відповідність контракту нагадувань і часовим межам."""
+    if not isinstance(data, dict):
+        raise ValueError("Відповідь моделі не є JSON-об'єктом")
+
+    normalized = dict(data)
+    if normalized.get("category") not in allowed_categories:
+        normalized["category"] = "Особисте"
+
+    response = NoteAnalyzeResponse(**normalized)
+    ref_naive = reference_now.replace(tzinfo=None)
+
+    if response.reminder_status == "ready":
+        parsed_dt = datetime.strptime(response.reminder_datetime, "%Y-%m-%d %H:%M")
+        if parsed_dt <= ref_naive:
+            raise ValueError("reminder_datetime має бути в майбутньому відносно reference_now")
+    elif response.reminder_status == "needs_time":
+        parsed_date = datetime.strptime(response.reminder_date, "%Y-%m-%d").date()
+        if parsed_date < ref_naive.date():
+            raise ValueError("reminder_date не може бути в минулому відносно reference_now")
+
+    return response
+
+
+async def invoke_gemini_cascade(
+    prompt: str,
+    api_key: str,
+    reference_now: datetime,
+    allowed_categories: set[str],
+) -> tuple[Optional[NoteAnalyzeResponse], list[str]]:
+    """Виконує каскадний виклик Gemini в межах обмеженого часового бюджету."""
     failures: list[str] = []
-
-    def with_diagnostics(result: NoteAnalyzeResponse) -> NoteAnalyzeResponse:
-        if failures:
-            result.reasoning += "\nЗбої під час обробки:\n" + "\n".join(failures)
-        return result
-
     cascade_started_at = time.monotonic()
 
     try:
@@ -281,24 +516,42 @@ async def analyze_note(request: NoteAnalyzeRequest):
                     timeout=min(MODEL_TIMEOUT_SECONDS, remaining_budget),
                 )
                 data = json.loads(response.text)
-                allowed_categories = set(BASE_CATEGORIES) | set(custom_categories)
-                if data.get("category") not in allowed_categories:
-                    data["category"] = "Особисте"
-                return with_diagnostics(NoteAnalyzeResponse(**data))
+                validated = validate_and_build_response(data, reference_now, allowed_categories)
+                return validated, failures
             except Exception as e:
                 failures.append(f"{model_name} — {type(e).__name__}: {e}".rstrip(": "))
-                # Мережа/таймаут/невалідний ключ не виправляться іншою моделлю —
-                # одразу переходимо до локального рушія.
                 if _is_non_transient_gemini_error(e):
                     break
-                # Інші збої (429, 500/503, 403/404, невалідний JSON) — пробуємо наступну модель.
                 continue
     except Exception as e:
         failures.append(f"Клієнт Gemini — {type(e).__name__}: {e}".rstrip(": "))
 
-    # Якщо збій усіх моделей каскаду або мережі — повертаємо результат локального рушія
+    return None, failures
+
+
+@app.post("/api/v1/notes/analyze", response_model=NoteAnalyzeResponse, status_code=status.HTTP_200_OK)
+async def analyze_note(request: NoteAnalyzeRequest):
+    """Основний ендпоінт для структурування нотатки через AI"""
+    clean_text, custom_categories, reference_now = prepare_analysis_input(request)
+    api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+
+    if not api_key:
+        return local_analyze(clean_text, custom_categories, reference_now)
+
+    prompt = build_analysis_prompt(clean_text, reference_now, request.timezone, custom_categories)
+    allowed_categories = set(BASE_CATEGORIES) | set(custom_categories)
+    ai_response, failures = await invoke_gemini_cascade(prompt, api_key, reference_now, allowed_categories)
+
+    def with_diagnostics(result: NoteAnalyzeResponse) -> NoteAnalyzeResponse:
+        if failures:
+            result.reasoning += "\nЗбої під час обробки:\n" + "\n".join(failures)
+        return result
+
+    if ai_response is not None:
+        return with_diagnostics(ai_response)
+
     try:
-        fallback = local_analyze(clean_text, custom_categories)
+        fallback = local_analyze(clean_text, custom_categories, reference_now)
     except Exception as fallback_error:
         failures.append(f"Локальний аналіз — {type(fallback_error).__name__}: {fallback_error}".rstrip(": "))
         fallback = NoteAnalyzeResponse(
@@ -309,6 +562,8 @@ async def analyze_note(request: NoteAnalyzeRequest):
             structured_content=clean_text,
             has_reminder=False,
             reminder_datetime=None,
+            reminder_status="none",
+            reminder_date=None,
             reasoning="Локальний аналіз недоступний; збережено сирий текст.",
         )
     return with_diagnostics(fallback)
