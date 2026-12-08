@@ -514,6 +514,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun MainScreen(
     analysisModel: AnalysisViewModel,
+    requestReminderPermissionsOnEntry: Boolean = true,
     pendingOpenNoteId: MutableLongState = mutableLongStateOf(-1L),
     pendingRescheduleNoteId: MutableLongState = mutableLongStateOf(-1L)
 ) {
@@ -557,8 +558,8 @@ fun MainScreen(
     }
 
     // Запитуємо дозволи на сповіщення та точні будильники під час першого запуску.
-    LaunchedEffect(Unit) {
-        requestReminderPermissionsIfNeeded()
+    LaunchedEffect(requestReminderPermissionsOnEntry) {
+        if (requestReminderPermissionsOnEntry) requestReminderPermissionsIfNeeded()
     }
 
     var inputText by remember { mutableStateOf(TextFieldValue("")) }

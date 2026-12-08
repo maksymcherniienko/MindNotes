@@ -22,7 +22,7 @@ description: Архітектура Android/FastAPI, схема Room БД, по�
 - **Backend (`backend/main.py`):** FastAPI + Pydantic DTOs (`NoteAnalyzeRequest`, `NoteAnalyzeResponse`), каскад `google.genai` + резервний `local_analyze`.
 - **Backend entrypoint (`backend/app.py`):** монтує Gradio UI на `/` через `gr.mount_gradio_app(...)`, зберігаючи маршрути FastAPI (`/health`, `/api/v1/notes/analyze`); запуск через `uvicorn` на порту `GRADIO_SERVER_PORT` (типово 7860).
 
-Під час аналізу головного поля кнопка «Відмінити» викликає AnalysisViewModel.cancelAnalysis(). Редактор повертає фокус, зберігає поточний текст і показує снекбар. Мережевий адаптер закриває активне з’єднання, а ViewModel відкидає результат скасованої корутини.
+Під час аналізу головного поля кнопка «Відмінити» викликає AnalysisViewModel.cancelAnalysis(). Редактор повертає фокус, зберігає поточний текст і показує снекбар «Аналіз скасовано». При звичайному відкритті MainScreen запитує дозволи нагадувань. UI-тест головного поля вимикає цей початковий запит через `requestReminderPermissionsOnEntry = false`. Мережевий адаптер закриває активне з’єднання, а ViewModel відкидає результат скасованої корутини.
 
 ## Потік даних
 ~~~text
@@ -31,7 +31,8 @@ MainScreen → AnalysisViewModel → AnalyzeNote → NoteRepository
         ├─► [GEMINI_API_KEY є] ─► Gemini cascade ─► JSON
         ├─► [Збій / без ключа] ─► backend local_analyze ─► JSON
         └─► [Мережа / сервер недоступний] ─► LocalNoteAnalyzer (on-device) ─► AnalyzedNote
-  └─► UiState.Success ─► NoteDao.insert (Room v4) ─► ReminderScheduler.scheduleReminder
+  └─► UiState.Success ─► прев’ю ─► підтвердження збереження ─► NoteDao.insert (Room v4)
+        ├─► за наявності нагадування з датою ─► ReminderScheduler.scheduleReminder
         └─► Flow ─► MainScreen ("Останні нотатки") / AllNotesScreen (LazyVerticalStaggeredGrid)
 
 ReminderReceiver
@@ -44,5 +45,5 @@ ReminderReceiver
 - Хардкод продакшн-URL `https://mindnotes-agux.onrender.com/api/v1/notes/analyze` у клієнті (для локального бекенду потрібен `10.0.2.2` або інший хост).
 - Аналіз головного поля використовує ViewModel та інтерфейс репозиторію. Обробка черги та запис у Room залишаються в MainScreen.
 - Монолітний `backend/main.py`; відсутні `pytest`-тести бекенду.
-- `local_analyze` прив'язує час нагадувань лише до `10:00` або `now + 3h`.
-- Часовий пояс залежить від коректності `client_datetime`/`timezone`, які передає клієнт; за відсутності або невалідності використовується `Europe/Kyiv`.
+- `local_analyze` повертає результат без нагадування. Android-аналізатор окремо розпізнає дати та час на пристрої.
+- Часовий пояс залежить від коректності `client_datetime`/`timezone`, які передає клієнт; для невалідної або відсутньої дати сервер бере поточний час у переданому валідному поясі, інакше — у `Europe/Kyiv`.

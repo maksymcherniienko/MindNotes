@@ -29,7 +29,7 @@ class MainFieldAnalysisTest {
             AnalyzedNote("Квиток на суботу", "Плани", "MEDIUM", "TEXT", text, false, null, "")
         }
         val model = AnalysisViewModel(AnalyzeNote(remote, NoteRepository { _, _ -> error("Offline") }))
-        screen.setContent { MindNotes2Theme { MainScreen(model) } }
+        screen.setContent { MindNotes2Theme { MainScreen(model, requestReminderPermissionsOnEntry = false) } }
         val editor = screen.onNode(hasSetTextAction())
         val analyze = screen.onNodeWithText("Аналізувати...")
         editor.performTextReplacement("аб")
