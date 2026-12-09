@@ -49,6 +49,7 @@ class NoteAnalyzeRequest(BaseModel):
     )
 
 class NoteAnalyzeResponse(BaseModel):
+    id: int
     title: str
     category: str
     priority: str = "MEDIUM"  # HIGH, MEDIUM, LOW
@@ -81,6 +82,8 @@ class NoteAnalyzeResponse(BaseModel):
                 raise ValueError("reminder_date має бути реальною датою у форматі YYYY-MM-DD") from exc
         return self
 
+class BatchNoteAnalyzeResponse(BaseModel):
+    items: list[NoteAnalyzeResponse] = Field(min_length=1)
 
 # --- Fallback NLP функція (офлайн/без API ключа) ---
 def resolve_reference_now(client_datetime: Optional[str], timezone_name: Optional[str]) -> datetime:
@@ -266,68 +269,68 @@ def _resolve_local_reminder(
     return "none", False, None, None
 
 
-def local_analyze(
-    text: str,
-    custom_categories: Optional[List[str]] = None,
-    reference_now: Optional[datetime] = None,
-) -> NoteAnalyzeResponse:
-    lower = text.lower()
-    ref_now = reference_now or resolve_reference_now(None, None)
-
-    # Визначення категорії
-    category = "Особисте"
-    matched_custom = next(
-        (
-            name.strip()
-            for name in (custom_categories or [])
-            if name and name.strip() and name.strip().lower() in lower
-        ),
-        None,
-    )
-    if matched_custom:
-        category = matched_custom
-    elif any(w in lower for w in ["купити", "магазин", "молоко", "хліб", "ціна"]):
-        category = "Покупки"
-    elif any(w in lower for w in ["лабораторн", "пара", "універ", "викладач", "сесія", "іспит"]):
-        category = "Навчання"
-    elif any(w in lower for w in ["проєкт", "мітинг", "зустріч", "дедлайн", "робота", "звіт"]):
-        category = "Робота"
-    elif any(w in lower for w in ["тренування", "зал", "лікар", "аптека"]):
-        category = "Здоров'я"
-
-    # Форматування списку
-    lines = [item.strip() for item in re.split(r"[,;\n]", text) if item.strip()]
-    action_keywords = (
-        "задачі", "завдання", "плани", "треба", "потрібно",
-        "зробити", "купити", "написати", "здати", "підготувати"
-    )
-    has_action_intent = any(kw in lower for kw in action_keywords)
-    is_checklist_category = category in ("Покупки", "Плани", "Робота", "Навчання")
-    if len(lines) >= 2 or (has_action_intent and (len(lines) >= 2 or is_checklist_category or len(lines) == 1)):
-        format_type = "CHECKLIST"
-        structured_content = "\n".join(f"- [ ] {l.capitalize()}" for l in lines)
-    else:
-        format_type = "TEXT"
-        structured_content = text.strip()
-
-    title = " ".join(text.split()[:4]).capitalize()
-    reminder_status, has_reminder, reminder_datetime, reminder_date = _resolve_local_reminder(
-        text, lower, ref_now
-    )
-
-    return NoteAnalyzeResponse(
-        title=title,
-        category=category,
-        priority="HIGH" if any(w in lower for w in ["терміново", "важливо", "дедлайн", "аварійно", "негайно"]) else ("LOW" if category == "Покупки" else "MEDIUM"),
-        format_type=format_type,
-        structured_content=structured_content,
-        has_reminder=has_reminder,
-        reminder_datetime=reminder_datetime,
-        reminder_status=reminder_status,
-        reminder_date=reminder_date,
-        reasoning="Оброблено локальним евристичним рушієм бекенду"
-    )
-
+# def local_analyze(
+#     text: str,
+#     custom_categories: Optional[List[str]] = None,
+#     reference_now: Optional[datetime] = None,
+# ) -> NoteAnalyzeResponse:
+#     lower = text.lower()
+#     ref_now = reference_now or resolve_reference_now(None, None)
+#
+#     # Визначення категорії
+#     category = "Особисте"
+#     matched_custom = next(
+#         (
+#             name.strip()
+#             for name in (custom_categories or [])
+#             if name and name.strip() and name.strip().lower() in lower
+#         ),
+#         None,
+#     )
+#     if matched_custom:
+#         category = matched_custom
+#     elif any(w in lower for w in ["купити", "магазин", "молоко", "хліб", "ціна"]):
+#         category = "Покупки"
+#     elif any(w in lower for w in ["лабораторн", "пара", "універ", "викладач", "сесія", "іспит"]):
+#         category = "Навчання"
+#     elif any(w in lower for w in ["проєкт", "мітинг", "зустріч", "дедлайн", "робота", "звіт"]):
+#         category = "Робота"
+#     elif any(w in lower for w in ["тренування", "зал", "лікар", "аптека"]):
+#         category = "Здоров'я"
+#
+#     # Форматування списку
+#     lines = [item.strip() for item in re.split(r"[,;\n]", text) if item.strip()]
+#     action_keywords = (
+#         "задачі", "завдання", "плани", "треба", "потрібно",
+#         "зробити", "купити", "написати", "здати", "підготувати"
+#     )
+#     has_action_intent = any(kw in lower for kw in action_keywords)
+#     is_checklist_category = category in ("Покупки", "Плани", "Робота", "Навчання")
+#     if len(lines) >= 2 or (has_action_intent and (len(lines) >= 2 or is_checklist_category or len(lines) == 1)):
+#         format_type = "CHECKLIST"
+#         structured_content = "\n".join(f"- [ ] {l.capitalize()}" for l in lines)
+#     else:
+#         format_type = "TEXT"
+#         structured_content = text.strip()
+#
+#     title = " ".join(text.split()[:4]).capitalize()
+#     reminder_status, has_reminder, reminder_datetime, reminder_date = _resolve_local_reminder(
+#         text, lower, ref_now
+#     )
+#
+#     return NoteAnalyzeResponse(
+#         title=title,
+#         category=category,
+#         priority="HIGH" if any(w in lower for w in ["терміново", "важливо", "дедлайн", "аварійно", "негайно"]) else ("LOW" if category == "Покупки" else "MEDIUM"),
+#         format_type=format_type,
+#         structured_content=structured_content,
+#         has_reminder=has_reminder,
+#         reminder_datetime=reminder_datetime,
+#         reminder_status=reminder_status,
+#         reminder_date=reminder_date,
+#         reasoning="Оброблено локальним евристичним рушієм бекенду"
+#     )
+#
 
 # --- Ендпоінти ---
 @app.get("/health", status_code=status.HTTP_200_OK)
@@ -454,15 +457,15 @@ def build_analysis_prompt(
         Приклад 3: На зміні в книгарні треба перевірити коробку з новими коміксами. За накладною їх дванадцять, а на полицю вчора виставили тільки десять. Коли закінчу, маю написати адміністраторці, скільки примірників знайшлося. З англійської треба записати хвилинну розповідь про книжку, яку я порадив би другу. Текст уже є в зошиті, лишилося потренувати вимову й записати голосове. А ввечері хочемо з братом сходити в кіно. Він звільниться о сьомій, тож подивись, які сеанси починаються пізніше.
         Категорії: Робота, Навчання, Плани
 
-        Кожна окрема нотатка за категорією має мати свій окремий час (за наявності), та в цілому всі вони мають бути оброблені за однаковими правилами описаними вище
+        Кожна окрема нотатка за категорією має мати свій окремий час (за наявності, якщо треба виставити час у нотатку де багато завдань пов'язаних з часом то постав найближчий час з наявних), та в цілому всі вони мають бути оброблені за однаковими правилами описаними вище
 
 
         Поверни JSON у такій структурі, (кожна окремо визначена категорія це новий айтем, у якого айді на 1 більше за попередній):
-        {{
-            items: [
-                "id": число, має починатись з 1
+        {
+            "items": [
+                {
                 "title": "Короткий заголовок (3-5 слів)",
-                "category": точна назва підходящої користувацької категорії або одна з базових категорій,
+                "category": "точна назва підходящої користувацької категорії або одна з базових категорій",
                 "priority": "HIGH" | "MEDIUM" | "LOW",
                 "format_type": "CHECKLIST" | "BULLET_LIST" | "TEXT",
                 "structured_content": "відформатований текст списком або абзацами",
@@ -471,8 +474,9 @@ def build_analysis_prompt(
                 "reminder_status": "none" | "ready" | "needs_time",
                 "reminder_date": "YYYY-MM-DD" або null,
                 "reasoning": "коротке пояснення українською мовою"
+                },
             ]
-        }}
+        }
         """
 
 
@@ -537,9 +541,27 @@ async def invoke_gemini_cascade(
                     ),
                     timeout=min(MODEL_TIMEOUT_SECONDS, remaining_budget),
                 )
+
                 data = json.loads(response.text)
-                validated = validate_and_build_response(data, reference_now, allowed_categories)
-                return validated, failures
+
+                if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+                    raise ValueError("Gemini response must contain an items array")
+
+
+                validated = []
+                for index, item in enumerate(data['items', start=1]:
+                    if not isinstance(item,dict):
+                        raise ValueError(f'Item {index} must be an object')
+
+                    item_with_id = {**item, "id": index}
+                    validated_items.append(
+                        validate_and_build_response(
+                            item_with_id, reference_now, allowed_categories
+                        )
+                    )
+
+
+                return BatchNoteAnalyzeResponse(items=validated), failures
             except Exception as e:
                 failures.append(f"{model_name} — {type(e).__name__}: {e}".rstrip(": "))
                 if _is_non_transient_gemini_error(e):
@@ -558,7 +580,7 @@ async def analyze_note(request: NoteAnalyzeRequest):
     api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
 
     if not api_key:
-        return local_analyze(clean_text, custom_categories, reference_now)
+        print("NO API KEY")
 
     prompt = build_analysis_prompt(clean_text, reference_now, request.timezone, custom_categories)
     allowed_categories = set(BASE_CATEGORIES) | set(custom_categories)
@@ -572,20 +594,20 @@ async def analyze_note(request: NoteAnalyzeRequest):
     if ai_response is not None:
         return with_diagnostics(ai_response)
 
-    try:
-        fallback = local_analyze(clean_text, custom_categories, reference_now)
-    except Exception as fallback_error:
-        failures.append(f"Локальний аналіз — {type(fallback_error).__name__}: {fallback_error}".rstrip(": "))
-        fallback = NoteAnalyzeResponse(
-            title=" ".join(clean_text.split()[:4]).capitalize(),
-            category="Особисте",
-            priority="MEDIUM",
-            format_type="TEXT",
-            structured_content=clean_text,
-            has_reminder=False,
-            reminder_datetime=None,
-            reminder_status="none",
-            reminder_date=None,
-            reasoning="Локальний аналіз недоступний; збережено сирий текст.",
-        )
+#     try:
+#         fallback = local_analyze(clean_text, custom_categories, reference_now)
+#     except Exception as fallback_error:
+#         failures.append(f"Локальний аналіз — {type(fallback_error).__name__}: {fallback_error}".rstrip(": "))
+#         fallback = NoteAnalyzeResponse(
+#             title=" ".join(clean_text.split()[:4]).capitalize(),
+#             category="Особисте",
+#             priority="MEDIUM",
+#             format_type="TEXT",
+#             structured_content=clean_text,
+#             has_reminder=False,
+#             reminder_datetime=None,
+#             reminder_status="none",
+#             reminder_date=None,
+#             reasoning="Локальний аналіз недоступний; збережено сирий текст.",
+#         )
     return with_diagnostics(fallback)
