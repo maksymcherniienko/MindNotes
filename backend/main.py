@@ -434,6 +434,10 @@ def build_analysis_prompt(
         - "ready": є намір нагадування/запланованої дії І є точний майбутній час або повна відносна тривалість ("о 15:30", "через 30 хвилин"). Тоді: reminder_status="ready", has_reminder=true, reminder_datetime="YYYY-MM-DD HH:MM", reminder_date=null.
         - "needs_time": є одна однозначно визначена дата, а з контексту зрозуміло, що користувач планує дію, має зобов’язання або хоче отримати нагадування. Обирай цей стан, якщо для планування потрібен точний час, а його пропущено або описано приблизно ("вранці", "після обіду", "увечері"). Слова "нагадай", "нагадати" та "постав нагадування" підсилюють висновок. Дію також може виражати формулювання на кшталт "треба здати", "маю забрати" або "подзвонити завтра". Звичайна згадка дати без дії або наміру нагадати відповідає "none".
         Тоді: reminder_status="needs_time", has_reminder=false, reminder_datetime=null, reminder_date="YYYY-MM-DD".
+        - Ніколи не налаштовуй reminder_datetime щоб воно було раніше ніж час користувача на даний момент: {now_str}
+        Приклад користувач планує задачу наприклад на понеділок, а сьогодні вівторок, середа, четвер, п'ятниця, субота або неділя, то треба налаштовувати нагадування на найближчий у майбутньому понеділок, так само і з будь яким іншим днем тижня
+        Якщо користувач пише що у нього якийсь план або задача на час який вже пройшов цього дня, вважай це тим що він планує це на цей же день наступного тижня
+        Наприклад: (Сьогодні вівторок 18:00) "У вівторок треба о другій дня допомогти бабусі з її велосипедом". Ти маєш створити нагадування на НАСТУПНИЙ вівторок на цей же час
 
         - "Завтра треба здати звіт" → "needs_time", reminder_date — завтрашня дата.
         - "Завтра ввечері подзвонити мамі" → "needs_time", reminder_date — завтрашня дата.
@@ -461,22 +465,23 @@ def build_analysis_prompt(
 
 
         Поверни JSON у такій структурі, (кожна окремо визначена категорія це новий айтем, у якого айді на 1 більше за попередній):
-        {
+        {{
             "items": [
-                {
+                {{
+                "id": "айді в форматі інт починаючи з 1"
                 "title": "Короткий заголовок (3-5 слів)",
                 "category": "точна назва підходящої користувацької категорії або одна з базових категорій",
                 "priority": "HIGH" | "MEDIUM" | "LOW",
                 "format_type": "CHECKLIST" | "BULLET_LIST" | "TEXT",
                 "structured_content": "відформатований текст списком або абзацами",
-                "has_reminder": true чи false,
+                "has_reminder": "true чи false",
                 "reminder_datetime": "YYYY-MM-DD HH:MM" або null,
                 "reminder_status": "none" | "ready" | "needs_time",
                 "reminder_date": "YYYY-MM-DD" або null,
                 "reasoning": "коротке пояснення українською мовою"
-                },
+                }},
             ]
-        }
+        }}
         """
 
 
@@ -499,7 +504,7 @@ def validate_and_build_response(
     if response.reminder_status == "ready":
         parsed_dt = datetime.strptime(response.reminder_datetime, "%Y-%m-%d %H:%M")
         if parsed_dt <= ref_naive:
-            raise ValueError("reminder_datetime має бути в майбутньому відносно reference_now")
+            raise ValueError(f"reminder_datetime має бути в майбутньому відносно reference_now час зараз: {ref_naive}, час нагадування: {parsed_dt}")
     elif response.reminder_status == "needs_time":
         parsed_date = datetime.strptime(response.reminder_date, "%Y-%m-%d").date()
         if parsed_date < ref_naive.date():
@@ -549,12 +554,12 @@ async def invoke_gemini_cascade(
 
 
                 validated = []
-                for index, item in enumerate(data['items', start=1]:
+                for index, item in enumerate(data['items'], start=1):
                     if not isinstance(item,dict):
                         raise ValueError(f'Item {index} must be an object')
 
                     item_with_id = {**item, "id": index}
-                    validated_items.append(
+                    validated.append(
                         validate_and_build_response(
                             item_with_id, reference_now, allowed_categories
                         )
@@ -573,7 +578,7 @@ async def invoke_gemini_cascade(
     return None, failures
 
 
-@app.post("/api/v1/notes/analyze", response_model=NoteAnalyzeResponse, status_code=status.HTTP_200_OK)
+@app.post("/api/v1/notes/analyze", response_model=BatchNoteAnalyzeResponse, status_code=status.HTTP_200_OK)
 async def analyze_note(request: NoteAnalyzeRequest):
     """Основний ендпоінт для структурування нотатки через AI"""
     clean_text, custom_categories, reference_now = prepare_analysis_input(request)
@@ -586,13 +591,15 @@ async def analyze_note(request: NoteAnalyzeRequest):
     allowed_categories = set(BASE_CATEGORIES) | set(custom_categories)
     ai_response, failures = await invoke_gemini_cascade(prompt, api_key, reference_now, allowed_categories)
 
-    def with_diagnostics(result: NoteAnalyzeResponse) -> NoteAnalyzeResponse:
-        if failures:
-            result.reasoning += "\nЗбої під час обробки:\n" + "\n".join(failures)
-        return result
+    if ai_response is None:
+        for failure in failures:
+            print(failure)  # Діагностика в локальній консолі Uvicorn
+        raise HTTPException(
+            status_code=502,
+            detail="Не вдалося отримати коректну відповідь Gemini",
+        )
+    return ai_response
 
-    if ai_response is not None:
-        return with_diagnostics(ai_response)
 
 #     try:
 #         fallback = local_analyze(clean_text, custom_categories, reference_now)
