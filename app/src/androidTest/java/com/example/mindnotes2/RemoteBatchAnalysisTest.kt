@@ -43,6 +43,8 @@ class RemoteBatchAnalysisTest {
         val notes = parseAnalyzeResponse("""{"items": [$ready, $pending]}""", rawText, referenceNow)
 
         assertEquals(listOf("Зустріч", "Здати звіт"), notes.map { it.title })
+        assertEquals("Робота", notes[0].category)
+        assertEquals("Є дата і час", notes[0].reasoning)
         assertEquals(ReminderStatus.READY, notes[0].reminderStatus)
         assertEquals("2026-12-11 15:30", notes[0].reminderDatetime)
         assertEquals(ReminderStatus.NEEDS_TIME, notes[1].reminderStatus)

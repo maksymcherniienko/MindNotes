@@ -53,12 +53,6 @@ suspend fun callBackendApi(
     }
 }
 
-internal suspend fun callBackendApiForSingleNote(
-    rawText: String,
-    customCategories: List<String>
-): AnalyzedNote = callBackendApi(rawText, customCategories).singleOrNull()
-    ?: error("Бекенд повернув кілька нотаток для одиночного аналізу")
-
 private fun executeRequest(conn: HttpURLConnection, body: JSONObject): List<AnalyzedNote> {
     return try {
         OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(body.toString()) }
@@ -105,7 +99,7 @@ private fun JSONObject.toFieldMap(): Map<String, Any?> = buildMap {
     val keys = keys()
     while (keys.hasNext()) {
         val key = keys.next()
-        put(key, if (isNull(key)) null else get(key))
+        put(key, if (isNull(key)) null else this@toFieldMap.get(key))
     }
 }
 

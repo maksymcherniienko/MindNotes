@@ -6,8 +6,10 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
-@Database(entities = [NoteEntity::class], version = 4, exportSchema = false)
+@Database(entities = [NoteEntity::class], version = 5, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun noteDao(): NoteDao
 
@@ -22,6 +24,12 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "mindnotes_database"
                 )
+                    .addMigrations(object : Migration(4, 5) {
+                        override fun migrate(db: SupportSQLiteDatabase) {
+                            db.execSQL("ALTER TABLE notes ADD COLUMN reviewGroupId INTEGER")
+                            db.execSQL("ALTER TABLE notes ADD COLUMN pendingReminderDate TEXT")
+                        }
+                    })
                     .build()
                 INSTANCE = instance
                 instance

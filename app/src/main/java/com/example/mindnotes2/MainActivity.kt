@@ -31,6 +31,8 @@ import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.items as staggeredItems
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -750,6 +752,8 @@ fun MainScreen(
      * Збереження вже обробленої нотатки (з онлайн-режиму).
      */
     fun saveNote(draftId: Long, data: AnalyzedNote, rawText: String) {
+        val activePreview = analysisModel.state as? UiState.Success ?: return
+        val draft = activePreview.drafts.firstOrNull { it.id == draftId } ?: return
         if (draftId in savingDraftIds) return
         savingDraftIds.add(draftId)
         val submittedInput = inputText
@@ -770,11 +774,14 @@ fun MainScreen(
                     reminderDatetime = if (canSchedule) data.reminderDatetime else null,
                     reasoning = data.reasoning
                 )
-                val insertedId = withContext(Dispatchers.IO) { database.noteDao().insert(entity) }
+                val insertedId = withContext(Dispatchers.IO) {
+                    draft.storedId?.let { database.noteDao().confirmReview(it, entity) }
+                        ?: database.noteDao().insert(entity)
+                }
                 val preview = analysisModel.state as? UiState.Success
                 if (preview?.drafts?.any { it.id == draftId } == true) {
                     analysisModel.removeSavedDraft(draftId)
-                    if (analysisModel.state == UiState.Idle && inputText == submittedInput) {
+                    if (draft.storedId == null && analysisModel.state == UiState.Idle && inputText == submittedInput) {
                         inputText = TextFieldValue("")
                     }
                 }
@@ -825,88 +832,74 @@ fun MainScreen(
         selectedNote = null
     }
 
-    /**
-     * Скінченний автомат (FSM) та відправка відкладеного запиту з черги:
-     * Очікує / Помилка ->  Надіслати-> Надсилається -> Успіх -> Готово
-     *                                                  -> Збій -> Помилка
-     */
+    fun showQueuePreview(rows: List<NoteEntity>) {
+        if (rows.isEmpty()) return
+        val current = analysisModel.state
+        if (current is UiState.Success || current is UiState.Loading) {
+            if (current is UiState.Success && current.drafts.any { it.storedId == rows.first().id }) {
+                selectedNote = null
+                currentTab = AppTab.CREATE_NOTE
+            } else {
+                showAppSnackbar("Чернетки доступні в черзі. Спочатку завершіть поточний перегляд.")
+            }
+            return
+        }
+        val drafts = rows.map { row ->
+            val status = when {
+                row.reminderDatetime != null -> ReminderStatus.READY
+                row.pendingReminderDate != null -> ReminderStatus.NEEDS_TIME
+                else -> ReminderStatus.NONE
+            }
+            row.id to AnalyzedNote(
+                title = row.title, category = row.category, priority = row.priority,
+                formatType = row.formatType, structuredContent = row.structuredContent,
+                hasReminder = status == ReminderStatus.READY, reminderDatetime = row.reminderDatetime,
+                reasoning = row.reasoning, reminderStatus = status, reminderDate = row.pendingReminderDate
+            )
+        }
+        analysisModel.showQueuedDrafts(drafts, rows.first().rawText)
+        selectedNote = null
+        selectedNoteIds = emptySet()
+        currentTab = AppTab.CREATE_NOTE
+    }
+
+    fun openStoredNote(note: NoteEntity) {
+        val groupId = note.reviewGroupId
+        if (groupId == null) {
+            selectedNote = note
+        } else {
+            scope.launch {
+                val drafts = withContext(Dispatchers.IO) { database.noteDao().reviewDrafts(groupId) }
+                showQueuePreview(drafts)
+            }
+        }
+    }
+
     fun processQueueItem(note: NoteEntity) {
-        // Рівень 2 захисту: перевірка логічного стану та блокування за ID
-        if (note.status == NoteStatus.SENDING || activeSendingIds.contains(note.id)) {
-            // Повторний або паралельний виклик блокується
-            return
-        }
-
+        if (note.id in activeSendingIds) return
         val queryText = note.rawText.ifBlank { note.structuredContent }.trim()
-        val error = noteLengthError(queryText)
-        if (error != null) {
-            showAppSnackbar(error)
-            return
-        }
-
-        // Реєстрація активного запиту
+        noteLengthError(queryText)?.let { showAppSnackbar(it); return }
+        val categories = customCategories.map { it.name }
         activeSendingIds.add(note.id)
-
-        scope.launch(Dispatchers.IO) {
+        scope.launch {
             try {
-                // 1. Перехід у стан "Надсилається"
-                val sendingNote = note.copy(status = NoteStatus.SENDING)
-                database.noteDao().update(sendingNote)
-
-                // 2. Виконання мережевого запиту до backend
-                val result = callBackendApiForSingleNote(queryText, customCategories.map { it.name })
-
-                // 3. Стан "Готово": прив'язка результату та збереження в історію
-                val isReadyReminder = result.reminderStatus == ReminderStatus.READY &&
-                    result.hasReminder &&
-                    !result.reminderDatetime.isNullOrBlank()
-                val completedNote = sendingNote.copy(
-                    status = NoteStatus.COMPLETED,
-                    title = result.title,
-                    category = result.category,
-                    priority = result.priority,
-                    formatType = result.formatType,
-                    structuredContent = result.structuredContent,
-                    hasReminder = isReadyReminder,
-                    reminderDatetime = if (isReadyReminder) result.reminderDatetime else null,
-                    reasoning = result.reasoning
-                )
-                database.noteDao().update(completedNote)
-
-                val reminderDatetime = completedNote.reminderDatetime
-                if (isReadyReminder && !reminderDatetime.isNullOrBlank()) {
-                    ReminderScheduler.scheduleReminder(
-                        context = context,
-                        noteId = completedNote.id,
-                        title = completedNote.title,
-                        content = completedNote.structuredContent.ifBlank { completedNote.rawText },
-                        reminderDatetime = reminderDatetime
+                val results = callBackendApi(queryText, categories)
+                val drafts = results.map { data ->
+                    note.copy(
+                        rawText = queryText, title = data.title, category = data.category,
+                        priority = data.priority, formatType = data.formatType,
+                        structuredContent = data.structuredContent, reasoning = data.reasoning,
+                        reminderDatetime = data.reminderDatetime, pendingReminderDate = data.reminderDate
                     )
                 }
-
-                withContext(Dispatchers.Main) {
-                    if (isReadyReminder) {
-                        requestReminderPermissionsIfNeeded()
-                    }
-                    val message = if (result.reminderStatus == ReminderStatus.NEEDS_TIME) {
-                        "Нотатку «${completedNote.title}» збережено без будильника — час можна задати в її деталях"
-                    } else {
-                        "Нотатку «${completedNote.title}» успішно опрацьовано бекендом!"
-                    }
-                    showAppSnackbar(message)
-                }
+                val rows = withContext(Dispatchers.IO) { database.noteDao().storeQueueResult(note, drafts) }
+                showQueuePreview(rows)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                // 4. Стан "Помилка": локальні дані не втрачаються, залишається для повтору
-                val errorNote = note.copy(status = NoteStatus.ERROR)
-                database.noteDao().update(errorNote)
-
-                if (e is SocketTimeoutException) {
-                    withContext(Dispatchers.Main) {
-                        showAppSnackbar("⏳ Перевищено час очікування відповіді від сервера.")
-                    }
-                }
+                withContext(Dispatchers.IO) { database.noteDao().markQueueError(note.id) }
+                showAppSnackbar(getReadableErrorMessage(e))
             } finally {
-                // Звільнення блокування
                 activeSendingIds.remove(note.id)
             }
         }
@@ -1001,7 +994,7 @@ fun MainScreen(
                 notes = savedNotes,
                 selectedNoteIds = selectedNoteIds,
                 onSelectionChange = { selectedNoteIds = it },
-                onNoteClick = { selectedNote = it },
+                onNoteClick = ::openStoredNote,
                 onBatchDelete = { deleteNotes(it) },
                 customCategories = customCategories,
                 onCustomCategoriesChange = {
@@ -1479,11 +1472,11 @@ fun MainScreen(
 
                 if (savedNotes.isNotEmpty()) {
                     savedNotes.take(3).forEach { note ->
-                        val isItemSending = note.status == NoteStatus.SENDING || activeSendingIds.contains(note.id)
+                        val isItemSending = activeSendingIds.contains(note.id)
                         NoteQueueCard(
                             note = note,
                             isSending = isItemSending,
-                            onClick = { selectedNote = note },
+                            onClick = { openStoredNote(note) },
                             onSend = { processQueueItem(note) },
                             onDelete = { deleteNote(note) }
                         )
@@ -1527,14 +1520,20 @@ fun MainScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DraftPreviewPager(
     preview: UiState.Success,
     onDraftVisible: (Long) -> Unit,
     content: @Composable (NoteDraft, Modifier) -> Unit
 ) {
+    val requester = remember { BringIntoViewRequester() }
+    val previewModifier = Modifier.fillMaxWidth().bringIntoViewRequester(requester)
+    LaunchedEffect(preview.batchId) {
+        if (preview.drafts.first().storedId != null) requester.bringIntoView()
+    }
     if (preview.drafts.size == 1) {
-        content(preview.drafts.single(), Modifier.fillMaxWidth())
+        content(preview.drafts.single(), previewModifier)
         return
     }
 
@@ -1551,7 +1550,7 @@ private fun DraftPreviewPager(
             preview.drafts.getOrNull(pagerState.settledPage)?.let { onDraftVisible(it.id) }
         }
 
-        Box(Modifier.fillMaxWidth()) {
+        Box(previewModifier) {
             HorizontalPager(
                 state = pagerState,
                 modifier = Modifier.fillMaxWidth().testTag("draftPager"),
@@ -2284,7 +2283,8 @@ fun NoteQueueCard(
     val dateFormat = remember { SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault()) }
     val formattedDate = remember(note.createdAt) { dateFormat.format(Date(note.createdAt)) }
 
-    val isPending = note.status == NoteStatus.PENDING
+    val isPending = note.status == NoteStatus.PENDING || note.status == NoteStatus.SENDING
+    val isReview = note.status == NoteStatus.REVIEW
     val isError = note.status == NoteStatus.ERROR
     val isCompleted = note.status == NoteStatus.COMPLETED
 
@@ -2292,7 +2292,7 @@ fun NoteQueueCard(
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 4.dp)
-            .clickable(enabled = isCompleted) { onClick() },
+            .clickable(enabled = isCompleted || isReview) { onClick() },
         elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
@@ -2414,6 +2414,9 @@ fun NoteQueueCard(
                                 Text("Надсилається...", fontSize = 12.sp)
                             }
                         }
+                        isReview -> {
+                            OutlinedButton(onClick = onClick) { Text("Переглянути") }
+                        }
                         isPending -> {
                             // Стан "Очікує": активна кнопка «Надіслати»
                             Button(
@@ -2464,6 +2467,8 @@ fun StatusBadge(status: String, isSending: Boolean) {
         NoteStatus.PENDING -> Triple("⏳ Очікує", Color(0xFFFFF3E0), Color(0xFFE65100))
         NoteStatus.SENDING -> Triple("🔄 Надсилається", Color(0xFFE3F2FD), Color(0xFF0D47A1))
         NoteStatus.ERROR -> Triple("❌ Помилка", Color(0xFFFFEBEE), Color(0xFFC62828))
+        NoteStatus.REVIEW -> Triple("На перегляді", MaterialTheme.colorScheme.secondaryContainer,
+            MaterialTheme.colorScheme.onSecondaryContainer)
         else -> return
     }
 

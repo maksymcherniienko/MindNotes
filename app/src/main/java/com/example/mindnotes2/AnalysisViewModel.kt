@@ -12,7 +12,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 
-data class NoteDraft(val id: Long, val note: AnalyzedNote)
+data class NoteDraft(val id: Long, val note: AnalyzedNote, val storedId: Long? = null)
 
 sealed class UiState {
     object Idle : UiState()
@@ -77,6 +77,13 @@ class AnalysisViewModel : ViewModel {
         activeAnalysis = null
         reset()
         notifications.trySend("Аналіз скасовано")
+    }
+
+    fun showQueuedDrafts(notes: List<Pair<Long, AnalyzedNote>>, rawText: String) {
+        require(notes.isNotEmpty())
+        val drafts = notes.map { (storedId, note) -> NoteDraft(nextDraftId++, note, storedId) }
+        retryRequest = null
+        state = UiState.Success(drafts, rawText)
     }
 
     fun updatePreview(draftId: Long, note: AnalyzedNote) {

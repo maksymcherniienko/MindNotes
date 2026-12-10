@@ -35,6 +35,35 @@ class NoteDaoTest {
         database.close()
     }
 
+    @Test fun queuedBatchSurvivesPartialConfirmationAndRetry() = runBlocking {
+        val request = NoteEntity(rawText = "Зустріч і звіт", status = NoteStatus.PENDING)
+        val source = request.copy(id = noteDao.insert(request))
+        val drafts = listOf(
+            source.copy(title = "Зустріч", reminderDatetime = "2027-01-05 12:00"),
+            source.copy(title = "Звіт", pendingReminderDate = "2027-01-06")
+        )
+        val rows = noteDao.storeQueueResult(source, drafts)
+        Assert.assertEquals(listOf("Зустріч", "Звіт"), rows.map { it.title })
+        Assert.assertEquals(source.id, rows.first().id)
+        Assert.assertTrue(rows.all { it.status == NoteStatus.REVIEW && !it.hasReminder })
+        Assert.assertTrue(noteDao.storeQueueResult(source, drafts).isEmpty())
+
+        noteDao.confirmReview(rows.first().id, NoteEntity(title = "Зустріч"))
+        val remaining = noteDao.reviewDrafts(source.id).single()
+        Assert.assertEquals("2027-01-06", remaining.pendingReminderDate)
+        noteDao.confirmReview(remaining.id, NoteEntity(title = "Звіт"))
+        Assert.assertTrue(noteDao.reviewDrafts(source.id).isEmpty())
+        Assert.assertEquals(2, noteDao.getAllNotes().first().size)
+    }
+
+    @Test fun singleQueueResultAlsoAwaitsConfirmation() = runBlocking {
+        val request = NoteEntity(rawText = "Одна справа", status = NoteStatus.ERROR)
+        val source = request.copy(id = noteDao.insert(request))
+        val result = noteDao.storeQueueResult(source, listOf(source.copy(title = "Справа"))).single()
+        Assert.assertEquals(NoteStatus.REVIEW, result.status)
+        Assert.assertEquals(result, noteDao.reviewDrafts(source.id).single())
+    }
+
     @Test
     fun insertAndRetrieveNote() = runBlocking {
         val note = NoteEntity(

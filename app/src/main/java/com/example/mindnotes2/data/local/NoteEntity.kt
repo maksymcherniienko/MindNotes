@@ -9,6 +9,7 @@ import androidx.room.PrimaryKey
 object NoteStatus {
     const val PENDING = "Очікує"
     const val SENDING = "Надсилається"
+    const val REVIEW = "На перегляді"
     const val COMPLETED = "Готово"
     const val ERROR = "Помилка"
 }
@@ -28,5 +29,7 @@ data class NoteEntity(
     val reminderDatetime: String? = null,
     val reasoning: String = "",
     val createdAt: Long = System.currentTimeMillis(),
-    val updatedAt: Long? = null
+    val updatedAt: Long? = null,
+    val reviewGroupId: Long? = null,
+    val pendingReminderDate: String? = null
 )
