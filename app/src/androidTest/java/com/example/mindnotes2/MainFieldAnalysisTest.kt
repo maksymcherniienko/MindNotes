@@ -24,9 +24,9 @@ class MainFieldAnalysisTest {
     @Test fun cancelEditAndAnalyzeAgain() {
         val original = "  Купити квиток на п’ятницю  "
         val corrected = "Купити квиток на суботу"
-        val remote = NoteRepository { text, _ ->
+        val remote = BatchNoteRepository { text, _ ->
             if (text == original.trim()) awaitCancellation()
-            AnalyzedNote("Квиток на суботу", "Плани", "MEDIUM", "TEXT", text, false, null, "")
+            listOf(AnalyzedNote("Квиток на суботу", "Плани", "MEDIUM", "TEXT", text, false, null, ""))
         }
         val model = AnalysisViewModel(AnalyzeNote(remote, NoteRepository { _, _ -> error("Offline") }))
         screen.setContent { MindNotes2Theme { MainScreen(model, requestReminderPermissionsOnEntry = false) } }
@@ -60,7 +60,7 @@ class MainFieldAnalysisTest {
             reminderStatus = ReminderStatus.NEEDS_TIME,
             reminderDate = "2026-12-09"
         )
-        val remote = NoteRepository { _, _ -> pending }
+        val remote = BatchNoteRepository { _, _ -> listOf(pending) }
         val model = AnalysisViewModel(AnalyzeNote(remote, NoteRepository { _, _ -> error("Offline") }))
         screen.setContent { MindNotes2Theme { MainScreen(model, requestReminderPermissionsOnEntry = false) } }
         val editor = screen.onNode(hasSetTextAction())
@@ -86,7 +86,7 @@ class MainFieldAnalysisTest {
             reminderStatus = ReminderStatus.READY,
             reminderDate = null
         )
-        val remote = NoteRepository { _, _ -> ready }
+        val remote = BatchNoteRepository { _, _ -> listOf(ready) }
         val model = AnalysisViewModel(AnalyzeNote(remote, NoteRepository { _, _ -> error("Offline") }))
         screen.setContent { MindNotes2Theme { MainScreen(model, requestReminderPermissionsOnEntry = false) } }
         val editor = screen.onNode(hasSetTextAction())
@@ -95,5 +95,32 @@ class MainFieldAnalysisTest {
         screen.onNodeWithText("⏰: 2026-12-09 15:30").performScrollTo().assertIsDisplayed()
         screen.onNodeWithText("О котрій нагадати?").assertDoesNotExist()
         saveEvidence("lab6-exact-time.png")
+    }
+
+    @Test fun swipingDraftsInBothDirectionsDismissesHint() {
+        val first = AnalyzedNote("Зустріч", "Робота", "MEDIUM", "TEXT", "План зустрічі", false, null, "")
+        val second = first.copy(title = "Звіт", structuredContent = "Надіслати звіт")
+        val third = first.copy(title = "Покупки", structuredContent = "Купити молоко")
+        val remote = BatchNoteRepository { _, _ -> listOf(first, second, third) }
+        val model = AnalysisViewModel(AnalyzeNote(remote, NoteRepository { _, _ -> error("Offline") }))
+        screen.setContent { MindNotes2Theme { MainScreen(model, requestReminderPermissionsOnEntry = false) } }
+
+        screen.onNode(hasSetTextAction()).performTextReplacement("Зустріч, звіт і покупки")
+        screen.onNodeWithText("Аналізувати...").performScrollTo().performClick()
+        val pager = screen.onNodeWithTag("draftPager").performScrollTo()
+        val hint = screen.onNodeWithContentDescription("Наступна чернетка")
+        screen.onNodeWithText("📌 Заголовок: Зустріч").assertIsDisplayed()
+        hint.assertIsDisplayed()
+
+        pager.performTouchInput { swipeLeft() }
+        screen.onNodeWithText("📌 Заголовок: Звіт").assertIsDisplayed()
+        hint.assertDoesNotExist()
+        pager.performTouchInput { swipeLeft() }
+        screen.onNodeWithText("📌 Заголовок: Покупки").assertIsDisplayed()
+
+        pager.performTouchInput { swipeRight() }
+        pager.performTouchInput { swipeRight() }
+        screen.onNodeWithText("📌 Заголовок: Зустріч").assertIsDisplayed()
+        hint.assertDoesNotExist()
     }
 }

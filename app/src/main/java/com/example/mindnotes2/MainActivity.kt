@@ -29,11 +29,14 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.items as staggeredItems
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Build
@@ -60,6 +63,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -72,6 +76,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
@@ -87,6 +92,7 @@ import androidx.core.content.ContextCompat
 import com.example.mindnotes2.data.local.AppDatabase
 import com.example.mindnotes2.data.local.NoteEntity
 import com.example.mindnotes2.data.local.NoteStatus
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -460,7 +466,7 @@ class MainActivity : ComponentActivity() {
     private val analysisModel by viewModels<AnalysisViewModel> {
         viewModelFactory {
             initializer {
-                AnalysisViewModel(AnalyzeNote(NoteRepository(::callBackendApi), NoteRepository(LocalNoteAnalyzer::analyze)))
+                AnalysisViewModel(AnalyzeNote(BatchNoteRepository(::callBackendApi), NoteRepository(LocalNoteAnalyzer::analyze)))
             }
         }
     }
@@ -569,6 +575,8 @@ fun MainScreen(
 
     // Стан для детального перегляду нотатки (null = список, non-null = деталі)
     var selectedNote by remember { mutableStateOf<NoteEntity?>(null) }
+    var editingDraftId by remember { mutableStateOf<Long?>(null) }
+    val savingDraftIds = remember { mutableStateListOf<Long>() }
     var currentTab by remember { mutableStateOf(AppTab.CREATE_NOTE) }
     var selectedNoteIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     val isSelectionMode = selectedNoteIds.isNotEmpty()
@@ -741,70 +749,80 @@ fun MainScreen(
     /**
      * Збереження вже обробленої нотатки (з онлайн-режиму).
      */
-    fun saveNote(data: AnalyzedNote, rawText: String) {
-        scope.launch(Dispatchers.IO) {
-            val canSchedule = data.reminderStatus == ReminderStatus.READY &&
-                data.hasReminder &&
-                !data.reminderDatetime.isNullOrBlank()
-            val entity = NoteEntity(
-                rawText = rawText,
-                status = NoteStatus.COMPLETED,
-                title = data.title,
-                category = data.category,
-                priority = data.priority,
-                formatType = data.formatType,
-                structuredContent = data.structuredContent,
-                hasReminder = canSchedule,
-                reminderDatetime = if (canSchedule) data.reminderDatetime else null,
-                reasoning = data.reasoning
-            )
-            val insertedId = database.noteDao().insert(entity)
-            val reminderDatetime = entity.reminderDatetime
-            if (canSchedule && !reminderDatetime.isNullOrBlank()) {
-                ReminderScheduler.scheduleReminder(
-                    context = context,
-                    noteId = insertedId,
-                    title = entity.title,
-                    content = entity.structuredContent.ifBlank { entity.rawText },
-                    reminderDatetime = reminderDatetime
+    fun saveNote(draftId: Long, data: AnalyzedNote, rawText: String) {
+        if (draftId in savingDraftIds) return
+        savingDraftIds.add(draftId)
+        val submittedInput = inputText
+        scope.launch {
+            try {
+                val canSchedule = data.reminderStatus == ReminderStatus.READY &&
+                    data.hasReminder &&
+                    !data.reminderDatetime.isNullOrBlank()
+                val entity = NoteEntity(
+                    rawText = rawText,
+                    status = NoteStatus.COMPLETED,
+                    title = data.title,
+                    category = data.category,
+                    priority = data.priority,
+                    formatType = data.formatType,
+                    structuredContent = data.structuredContent,
+                    hasReminder = canSchedule,
+                    reminderDatetime = if (canSchedule) data.reminderDatetime else null,
+                    reasoning = data.reasoning
                 )
-            }
-            withContext(Dispatchers.Main) {
-                if (canSchedule) {
+                val insertedId = withContext(Dispatchers.IO) { database.noteDao().insert(entity) }
+                val preview = analysisModel.state as? UiState.Success
+                if (preview?.drafts?.any { it.id == draftId } == true) {
+                    analysisModel.removeSavedDraft(draftId)
+                    if (analysisModel.state == UiState.Idle && inputText == submittedInput) {
+                        inputText = TextFieldValue("")
+                    }
+                }
+                val reminderDatetime = entity.reminderDatetime
+                if (canSchedule && !reminderDatetime.isNullOrBlank()) {
+                    withContext(Dispatchers.IO) {
+                        ReminderScheduler.scheduleReminder(
+                            context = context,
+                            noteId = insertedId,
+                            title = entity.title,
+                            content = entity.structuredContent.ifBlank { entity.rawText },
+                            reminderDatetime = reminderDatetime
+                        )
+                    }
                     requestReminderPermissionsIfNeeded()
                 }
-                analysisModel.reset()
-                inputText = TextFieldValue("")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                showAppSnackbar(getReadableErrorMessage(e))
+            } finally {
+                savingDraftIds.remove(draftId)
             }
         }
     }
 
-    /**
-     * Збереження чернетки, відредагованої з прев'ю AI-аналізу (id == 0L).
-     */
-    fun saveDraftFromPreview(note: NoteEntity) {
-        scope.launch(Dispatchers.IO) {
-            val entity = note.copy(status = NoteStatus.COMPLETED)
-            val insertedId = database.noteDao().insert(entity)
-            val reminderDatetime = entity.reminderDatetime
-            if (entity.hasReminder && !reminderDatetime.isNullOrBlank()) {
-                ReminderScheduler.scheduleReminder(
-                    context = context,
-                    noteId = insertedId,
-                    title = entity.title,
-                    content = entity.structuredContent.ifBlank { entity.rawText },
-                    reminderDatetime = reminderDatetime
-                )
-            }
-            withContext(Dispatchers.Main) {
-                if (entity.hasReminder && !reminderDatetime.isNullOrBlank()) {
-                    requestReminderPermissionsIfNeeded()
-                }
-                inputText = TextFieldValue("")
-                analysisModel.reset()
-                selectedNote = null
-            }
+    fun applyDraftEdits(note: NoteEntity) {
+        val draftId = editingDraftId ?: return
+        val preview = analysisModel.state as? UiState.Success ?: return
+        val original = preview.drafts.firstOrNull { it.id == draftId }?.note ?: return
+        val status = when {
+            note.hasReminder && !note.reminderDatetime.isNullOrBlank() -> ReminderStatus.READY
+            original.reminderStatus == ReminderStatus.NEEDS_TIME -> ReminderStatus.NEEDS_TIME
+            else -> ReminderStatus.NONE
         }
+        analysisModel.updatePreview(draftId, original.copy(
+            title = note.title,
+            category = note.category,
+            priority = note.priority,
+            formatType = note.formatType,
+            structuredContent = note.structuredContent,
+            hasReminder = status == ReminderStatus.READY,
+            reminderDatetime = note.reminderDatetime.takeIf { status == ReminderStatus.READY },
+            reminderStatus = status,
+            reminderDate = original.reminderDate.takeIf { status == ReminderStatus.NEEDS_TIME }
+        ))
+        editingDraftId = null
+        selectedNote = null
     }
 
     /**
@@ -836,7 +854,7 @@ fun MainScreen(
                 database.noteDao().update(sendingNote)
 
                 // 2. Виконання мережевого запиту до backend
-                val result = callBackendApi(queryText, customCategories.map { it.name })
+                val result = callBackendApiForSingleNote(queryText, customCategories.map { it.name })
 
                 // 3. Стан "Готово": прив'язка результату та збереження в історію
                 val isReadyReminder = result.reminderStatus == ReminderStatus.READY &&
@@ -969,7 +987,7 @@ fun MainScreen(
                 onUpdate = { updateNote(it) },
                 onSend = { processQueueItem(it) },
                 initialEditMode = currentNote.id == 0L,
-                onSaveDraft = { saveDraftFromPreview(it) },
+                onSaveDraft = ::applyDraftEdits,
                 autoOpenReschedule = autoOpenReschedule,
                 onAutoOpenRescheduleHandled = { autoOpenReschedule = false },
                 onShowMessage = { showAppSnackbar(it) },
@@ -1109,11 +1127,13 @@ fun MainScreen(
                         Spacer(modifier = Modifier.height(8.dp))
                         Text("Бекенд обробляє запит через Gemini...")
                     }
-                    is UiState.Success -> {
-                        var showReminderEditor by remember(state.data.reminderDatetime, state.data.reminderStatus) {
+                    is UiState.Success -> DraftPreviewPager(state, analysisModel::selectDraft) { draft, pageModifier ->
+                        val data = draft.note
+                        val isSaving = draft.id in savingDraftIds
+                        var showReminderEditor by remember(data.reminderDatetime, data.reminderStatus) {
                             mutableStateOf(false)
                         }
-                        var pendingTimeError by remember(state.data.reminderDate, state.data.reminderStatus) {
+                        var pendingTimeError by remember(data.reminderDate, data.reminderStatus) {
                             mutableStateOf<String?>(null)
                         }
                         val isDarkTheme = isSystemInDarkTheme() ||
@@ -1123,7 +1143,7 @@ fun MainScreen(
                             if (isDarkTheme) Color(0xFFD0D5DD) else MaterialTheme.colorScheme.outline
                         )
                         Card(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = pageModifier,
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
                         ) {
                             Column(modifier = Modifier.padding(16.dp)) {
@@ -1133,7 +1153,7 @@ fun MainScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = "📌 Заголовок: ${state.data.title}",
+                                        text = "📌 Заголовок: ${data.title}",
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 18.sp,
                                         modifier = Modifier.weight(1f)
@@ -1147,18 +1167,18 @@ fun MainScreen(
                                 }
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Icon(
-                                        imageVector = categoryIcon(state.data.category),
+                                        imageVector = categoryIcon(data.category),
                                         contentDescription = null,
                                         tint = MaterialTheme.colorScheme.primary,
                                         modifier = Modifier.size(16.dp)
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = "Категорія: ${state.data.category}",
+                                        text = "Категорія: ${data.category}",
                                         color = MaterialTheme.colorScheme.primary
                                     )
                                 }
-                                val (priorityLabel, priorityColor) = when (state.data.priority) {
+                                val (priorityLabel, priorityColor) = when (data.priority) {
                                     "HIGH" -> "⚡ Високий" to Color(0xFFD32F2F)
                                     "LOW" -> "☕ Низький" to Color(0xFF388E3C)
                                     else -> "📌 Середній" to Color(0xFFF57C00)
@@ -1167,15 +1187,15 @@ fun MainScreen(
                                 Spacer(modifier = Modifier.height(8.dp))
                                 Text("📝 Структурований текст:")
                                 FormattedNoteContent(
-                                    content = state.data.structuredContent,
-                                    formatType = state.data.formatType,
+                                    content = data.structuredContent,
+                                    formatType = data.formatType,
                                     onContentChange = { updated ->
-                                        analysisModel.updatePreview(state.data.copy(structuredContent = updated))
+                                        analysisModel.updatePreview(draft.id, data.copy(structuredContent = updated))
                                     }
                                 )
-                                val reminderDatetime = state.data.reminderDatetime
-                                val pendingDate = state.data.reminderDate
-                                if (state.data.reminderStatus == ReminderStatus.NEEDS_TIME && !pendingDate.isNullOrBlank()) {
+                                val reminderDatetime = data.reminderDatetime
+                                val pendingDate = data.reminderDate
+                                if (data.reminderStatus == ReminderStatus.NEEDS_TIME && !pendingDate.isNullOrBlank()) {
                                     Spacer(modifier = Modifier.height(8.dp))
                                     Card(
                                         modifier = Modifier.fillMaxWidth(),
@@ -1220,7 +1240,8 @@ fun MainScreen(
                                                                 if (selected.isAfter(LocalDateTime.now())) {
                                                                     pendingTimeError = null
                                                                     analysisModel.updatePreview(
-                                                                        state.data.copy(
+                                                                        draft.id,
+                                                                        data.copy(
                                                                             hasReminder = true,
                                                                             reminderDatetime = selected.format(reminderDateTimeFormatter),
                                                                             reminderStatus = ReminderStatus.READY,
@@ -1250,22 +1271,22 @@ fun MainScreen(
                                             }
                                             TextButton(
                                                 onClick = {
-                                                    val withoutReminder = state.data.copy(
+                                                    val withoutReminder = data.copy(
                                                         hasReminder = false,
                                                         reminderDatetime = null,
                                                         reminderStatus = ReminderStatus.NONE,
                                                         reminderDate = null
                                                     )
-                                                    analysisModel.updatePreview(withoutReminder)
-                                                    saveNote(withoutReminder, state.rawText)
+                                                    saveNote(draft.id, withoutReminder, state.rawText)
                                                 },
+                                                enabled = !isSaving,
                                                 modifier = Modifier.fillMaxWidth()
                                             ) {
                                                 Text("Зберегти без нагадування")
                                             }
                                         }
                                     }
-                                } else if (state.data.hasReminder && reminderDatetime != null) {
+                                } else if (data.hasReminder && reminderDatetime != null) {
                                     val reminderPast = isReminderPast(reminderDatetime)
                                     val reminderColor = if (reminderPast) {
                                         MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f)
@@ -1292,7 +1313,7 @@ fun MainScreen(
                                         )
                                         IconButton(
                                             onClick = {
-                                                analysisModel.updatePreview(state.data.copy(
+                                                analysisModel.updatePreview(draft.id, data.copy(
                                                         hasReminder = false,
                                                         reminderDatetime = null,
                                                         reminderStatus = ReminderStatus.NONE,
@@ -1314,7 +1335,7 @@ fun MainScreen(
                                             initialDatetime = reminderDatetime,
                                             onDismiss = { showReminderEditor = false },
                                             onConfirm = { newDatetime ->
-                                                analysisModel.updatePreview(state.data.copy(
+                                                analysisModel.updatePreview(draft.id, data.copy(
                                                         hasReminder = true,
                                                         reminderDatetime = newDatetime,
                                                         reminderStatus = ReminderStatus.READY,
@@ -1322,7 +1343,7 @@ fun MainScreen(
                                                     ))
                                             },
                                             onDeleteReminder = {
-                                                analysisModel.updatePreview(state.data.copy(
+                                                analysisModel.updatePreview(draft.id, data.copy(
                                                         hasReminder = false,
                                                         reminderDatetime = null,
                                                         reminderStatus = ReminderStatus.NONE,
@@ -1352,7 +1373,7 @@ fun MainScreen(
                                             initialDatetime = defaultReminderDatetime(),
                                             onDismiss = { showReminderEditor = false },
                                             onConfirm = { newDatetime ->
-                                                analysisModel.updatePreview(state.data.copy(
+                                                analysisModel.updatePreview(draft.id, data.copy(
                                                         hasReminder = true,
                                                         reminderDatetime = newDatetime,
                                                         reminderStatus = ReminderStatus.READY,
@@ -1361,7 +1382,7 @@ fun MainScreen(
                                                 showReminderEditor = false
                                             },
                                             onDeleteReminder = {
-                                                analysisModel.updatePreview(state.data.copy(
+                                                analysisModel.updatePreview(draft.id, data.copy(
                                                         hasReminder = false,
                                                         reminderDatetime = null,
                                                         reminderStatus = ReminderStatus.NONE,
@@ -1379,20 +1400,22 @@ fun MainScreen(
                                 ) {
                                     OutlinedButton(
                                         onClick = {
+                                            editingDraftId = draft.id
                                             selectedNote = NoteEntity(
                                                 id = 0L,
                                                 rawText = state.rawText,
                                                 status = NoteStatus.COMPLETED,
-                                                title = state.data.title,
-                                                category = state.data.category,
-                                                priority = state.data.priority,
-                                                formatType = state.data.formatType,
-                                                structuredContent = state.data.structuredContent,
-                                                hasReminder = state.data.hasReminder,
-                                                reminderDatetime = state.data.reminderDatetime,
-                                                reasoning = state.data.reasoning
+                                                title = data.title,
+                                                category = data.category,
+                                                priority = data.priority,
+                                                formatType = data.formatType,
+                                                structuredContent = data.structuredContent,
+                                                hasReminder = data.hasReminder,
+                                                reminderDatetime = data.reminderDatetime,
+                                                reasoning = data.reasoning
                                             )
                                         },
+                                        enabled = !isSaving,
                                         modifier = Modifier.weight(1f),
                                         border = previewButtonBorder
                                     ) {
@@ -1406,12 +1429,13 @@ fun MainScreen(
                                     }
                                     Button(
                                         onClick = {
-                                            if (state.data.reminderStatus == ReminderStatus.NEEDS_TIME) {
+                                            if (data.reminderStatus == ReminderStatus.NEEDS_TIME) {
                                                 pendingTimeError = "Оберіть час нагадування або натисніть «Зберегти без нагадування»"
                                             } else {
-                                                saveNote(state.data, state.rawText)
+                                                saveNote(draft.id, data, state.rawText)
                                             }
                                         },
+                                        enabled = !isSaving,
                                         modifier = Modifier.weight(1f)
                                     ) {
                                         Text(text = "💾 Зберегти",
@@ -1500,6 +1524,58 @@ fun MainScreen(
                 }
             }
         )
+    }
+}
+
+@Composable
+private fun DraftPreviewPager(
+    preview: UiState.Success,
+    onDraftVisible: (Long) -> Unit,
+    content: @Composable (NoteDraft, Modifier) -> Unit
+) {
+    if (preview.drafts.size == 1) {
+        content(preview.drafts.single(), Modifier.fillMaxWidth())
+        return
+    }
+
+    key(preview.batchId) {
+        val pagerState = rememberPagerState(
+            initialPage = preview.drafts.indexOfFirst { it.id == preview.selectedDraftId }
+                .coerceAtLeast(0),
+            pageCount = { preview.drafts.size }
+        )
+        val scope = rememberCoroutineScope()
+        val peek = with(LocalDensity.current) { 5f.toDp() }
+
+        LaunchedEffect(pagerState.settledPage) {
+            preview.drafts.getOrNull(pagerState.settledPage)?.let { onDraftVisible(it.id) }
+        }
+
+        Box(Modifier.fillMaxWidth()) {
+            HorizontalPager(
+                state = pagerState,
+                modifier = Modifier.fillMaxWidth().testTag("draftPager"),
+                contentPadding = PaddingValues(horizontal = peek),
+                verticalAlignment = Alignment.Top,
+                key = { preview.drafts[it].id }
+            ) { page ->
+                content(
+                    preview.drafts[page],
+                    Modifier.fillMaxWidth().drawWithContent {
+                        drawContent()
+                        if (page != pagerState.currentPage) drawRect(Color.Black.copy(alpha = 0.24f))
+                    }
+                )
+            }
+            if (preview.showSwipeHint && pagerState.currentPage == 0) {
+                FilledTonalIconButton(
+                    onClick = { scope.launch { pagerState.animateScrollToPage(1) } },
+                    modifier = Modifier.align(Alignment.CenterEnd).padding(end = 8.dp)
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Наступна чернетка")
+                }
+            }
+        }
     }
 }
 
@@ -2792,7 +2868,7 @@ fun NoteDetailScreen(
                     )
 
                     if (note.id == 0L) {
-                        // Чернетка з прев'ю AI: зберігаємо в Room і повертаємось до прев'ю.
+                        // Повертаємо відредаговану чернетку в прев’ю.
                         onSaveDraft(updatedNote)
                     } else {
                         onUpdate(updatedNote.copy(updatedAt = System.currentTimeMillis()))
@@ -2814,7 +2890,7 @@ fun NoteDetailScreen(
                 },
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text("💾 Зберегти зміни")
+                Text(if (note.id == 0L) "Застосувати зміни" else "💾 Зберегти зміни")
             }
         } else {
             Column {

@@ -44,23 +44,29 @@ fun interface NoteRepository {
     suspend fun analyze(text: String, categories: List<String>): AnalyzedNote
 }
 
+fun interface BatchNoteRepository {
+    suspend fun analyze(text: String, categories: List<String>): List<AnalyzedNote>
+}
+
 sealed interface AnalysisOutcome {
-    data class Ready(val note: AnalyzedNote, val text: String, val local: Boolean) : AnalysisOutcome
+    data class Ready(val notes: List<AnalyzedNote>, val text: String, val local: Boolean) : AnalysisOutcome
     data class Invalid(val reason: String) : AnalysisOutcome
     object Unavailable : AnalysisOutcome
 }
 
-class AnalyzeNote(private val remote: NoteRepository, private val local: NoteRepository) {
+class AnalyzeNote(private val remote: BatchNoteRepository, private val local: NoteRepository) {
     suspend operator fun invoke(input: String, categories: List<String>): AnalysisOutcome {
         val text = input.trim()
         noteLengthError(text)?.let { return AnalysisOutcome.Invalid(it) }
         return try {
-            AnalysisOutcome.Ready(remote.analyze(text, categories), text, local = false)
+            val notes = remote.analyze(text, categories)
+            require(notes.isNotEmpty())
+            AnalysisOutcome.Ready(notes, text, local = false)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             try {
-                AnalysisOutcome.Ready(local.analyze(text, categories), text, local = true)
+                AnalysisOutcome.Ready(listOf(local.analyze(text, categories)), text, local = true)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {

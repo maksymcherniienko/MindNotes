@@ -1,8 +1,6 @@
----
-trigger: model_decision
-description: Архітектура Android/FastAPI, схема Room БД, потік даних та активні технічні обмеження.
----
 # Архітектура та технічні обмеження
+
+> Довідка про архітектуру Android/FastAPI, схему Room БД, потік даних та активні технічні обмеження.
 
 ## Компоненти
 - **Android UI (Jetpack Compose, portrait-locked):**

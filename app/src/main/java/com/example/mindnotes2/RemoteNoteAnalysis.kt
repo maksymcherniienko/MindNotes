@@ -20,13 +20,13 @@ import org.json.JSONObject
 suspend fun callBackendApi(
     rawText: String,
     customCategories: List<String> = emptyList()
-): AnalyzedNote = withContext(Dispatchers.IO) {
+): List<AnalyzedNote> = withContext(Dispatchers.IO) {
     val url = URL(BuildConfig.BACKEND_ANALYZE_URL)
     val conn = (url.openConnection() as HttpURLConnection).apply {
         requestMethod = "POST"
         setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-        connectTimeout = 5000
-        readTimeout = 15000
+        connectTimeout = 10000
+        readTimeout = 30000
         doOutput = true
     }
 
@@ -53,7 +53,13 @@ suspend fun callBackendApi(
     }
 }
 
-private fun executeRequest(conn: HttpURLConnection, body: JSONObject): AnalyzedNote {
+internal suspend fun callBackendApiForSingleNote(
+    rawText: String,
+    customCategories: List<String>
+): AnalyzedNote = callBackendApi(rawText, customCategories).singleOrNull()
+    ?: error("Бекенд повернув кілька нотаток для одиночного аналізу")
+
+private fun executeRequest(conn: HttpURLConnection, body: JSONObject): List<AnalyzedNote> {
     return try {
         OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(body.toString()) }
 
@@ -78,16 +84,29 @@ internal fun parseAnalyzeResponse(
     responseJson: String,
     rawText: String,
     referenceNow: LocalDateTime = LocalDateTime.now()
-): AnalyzedNote {
+): List<AnalyzedNote> {
     val json = JSONObject(responseJson)
-    val fields = buildMap<String, Any?> {
-        val keys = json.keys()
-        while (keys.hasNext()) {
-            val key = keys.next()
-            put(key, if (json.isNull(key)) null else json.get(key))
-        }
+    if (!json.has("items")) {
+        return listOf(parseAnalyzeFields(json.toFieldMap(), rawText, referenceNow))
     }
-    return parseAnalyzeFields(fields, rawText, referenceNow)
+
+    val items = json.getJSONArray("items")
+    require(items.length() > 0) { "Масив items не може бути порожнім" }
+    return List(items.length()) { index ->
+        val fields = items.getJSONObject(index).toFieldMap()
+        require(fields.containsKey("reminder_status")) {
+            "Відсутнє поле reminder_status у нотатці ${index + 1}"
+        }
+        parseAnalyzeFields(fields, rawText, referenceNow)
+    }
+}
+
+private fun JSONObject.toFieldMap(): Map<String, Any?> = buildMap {
+    val keys = keys()
+    while (keys.hasNext()) {
+        val key = keys.next()
+        put(key, if (isNull(key)) null else get(key))
+    }
 }
 
 internal fun parseAnalyzeFields(

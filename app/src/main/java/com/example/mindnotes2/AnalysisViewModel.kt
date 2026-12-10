@@ -12,10 +12,18 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 
+data class NoteDraft(val id: Long, val note: AnalyzedNote)
+
 sealed class UiState {
     object Idle : UiState()
     object Loading : UiState()
-    data class Success(val data: AnalyzedNote, val rawText: String) : UiState()
+    data class Success(
+        val drafts: List<NoteDraft>,
+        val rawText: String,
+        val batchId: Long = drafts.first().id,
+        val selectedDraftId: Long = batchId,
+        val showSwipeHint: Boolean = drafts.size > 1
+    ) : UiState()
     data class Error(val message: String, val canRetry: Boolean = false) : UiState()
 }
 
@@ -31,6 +39,7 @@ class AnalysisViewModel : ViewModel {
     }
 
     private var activeAnalysis: Job? = null
+    private var nextDraftId = 0L
     var state by mutableStateOf<UiState>(UiState.Idle)
         private set
     private val notifications = Channel<String>(Channel.BUFFERED)
@@ -51,9 +60,11 @@ class AnalysisViewModel : ViewModel {
                     state = UiState.Error("Не вдалося опрацювати нотатку", canRetry = true)
                 }
                 is AnalysisOutcome.Ready -> {
-                    state = UiState.Success(result.note, result.text)
+                    val drafts = result.notes.map { NoteDraft(nextDraftId++, it) }
+                    state = UiState.Success(drafts, result.text)
                     val message = if (result.local) "Сервер недоступний — нотатку оброблено локально"
-                        else "Нотатку успішно опрацьовано бекендом!"
+                        else if (drafts.size == 1) "Нотатку успішно опрацьовано бекендом!"
+                        else "Аналіз завершено. Чернеток: ${drafts.size}"
                     notifications.send(message)
                 }
             }
@@ -68,9 +79,35 @@ class AnalysisViewModel : ViewModel {
         notifications.trySend("Аналіз скасовано")
     }
 
-    fun updatePreview(note: AnalyzedNote) {
+    fun updatePreview(draftId: Long, note: AnalyzedNote) {
         val preview = state as? UiState.Success ?: return
-        state = preview.copy(data = note)
+        state = preview.copy(drafts = preview.drafts.map {
+            if (it.id == draftId) it.copy(note = note) else it
+        })
+    }
+
+    fun selectDraft(draftId: Long) {
+        val preview = state as? UiState.Success ?: return
+        if (draftId != preview.selectedDraftId && preview.drafts.any { it.id == draftId }) {
+            state = preview.copy(selectedDraftId = draftId, showSwipeHint = false)
+        }
+    }
+
+    fun removeSavedDraft(draftId: Long) {
+        val preview = state as? UiState.Success ?: return
+        val index = preview.drafts.indexOfFirst { it.id == draftId }
+        if (index < 0) return
+        val drafts = preview.drafts.filterNot { it.id == draftId }
+        if (drafts.isEmpty()) {
+            reset()
+            return
+        }
+        val selectedDraftId = if (preview.selectedDraftId == draftId) {
+            drafts[index.coerceAtMost(drafts.lastIndex)].id
+        } else {
+            preview.selectedDraftId
+        }
+        state = preview.copy(drafts = drafts, selectedDraftId = selectedDraftId)
     }
 
     fun retry() {
