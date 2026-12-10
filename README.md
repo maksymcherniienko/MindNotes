@@ -4,7 +4,7 @@
 
 > **Архітектурна концепція:** *«Користувач пише, AI структурує, користувач підтверджує та зберігає»*.
 
-Лабораторна № 6, варіант А (розширення аналізу нагадувань). MindNotes2 розрізняє повне нагадування (`ready`), запит нагадування з датою без часу (`needs_time` → запит у прев'ю `«О котрій нагадати?»` з вибором часу або збереженням без нагадування) та звичайну нотатку зі згадкою дати (`none`). Попередній функціонал Лабораторної № 5 (скасування активного аналізу з головного поля) збережено.
+Додаток розрізняє три стани нагадувань: повне нагадування (`ready`), запит нагадування з датою без часу (`needs_time` → прев'ю `«О котрій нагадати?»` з вибором часу або збереженням без нагадування) та звичайну нотатку зі згадкою дати (`none`). Активний аналіз можна скасувати з головного поля, не втрачаючи введений текст.
 
 Джерело моделі — Google Gemini API через серверний SDK Google Gen AI. Для реального AI-аналізу потрібні мережа, чинний серверний GEMINI_API_KEY і доступна квота моделі. Передавайте ключ через змінну середовища або секрет хостингу. Ключ не потрібен Android-клієнту, локальному аналізатору та автономним тестам.
 
@@ -72,7 +72,8 @@ MindNotes2/
 │   ├── main.py                        # FastAPI (/health, /api/v1/notes/analyze), Gemini-каскад, local_analyze
 │   ├── app.py                         # Точка входу: монтує Gradio UI на "/" і запускає uvicorn (порт 7860)
 │   └── requirements.txt               # Залежності Python
-├── .agent/rules/                      # Architecture, Requirements, API Contract, Testing, AI Instructions
+├── AGENTS.md                          # Інструкції для AI-агентів (Codex)
+├── .agents/                           # rules/ (архітектура, API, вимоги, тести) + skills/
 └── README.md
 ```
 
@@ -92,7 +93,7 @@ MindNotes2/
 ### Потік даних аналізу нотатки
 ```text
 MainScreen → AnalysisViewModel → AnalyzeNote → RemoteNoteAnalysis (POST /api/v1/notes/analyze)
-  ├─► [GEMINI_API_KEY є] → Gemini cascade (60s/модель, 90s бюджет; клієнт: 5s connect / 15s read)
+  ├─► [GEMINI_API_KEY є] → Gemini (30 с сумарно на всі спроби; Android: 10 с на з’єднання, 30 с на читання відповіді)
   │     └─► validate_and_build_response → JSON (none / ready / needs_time)
   ├─► [Немає ключа / збій] → backend local_analyze(reference_now) → JSON (none / ready / needs_time)
   └─► [Мережа недоступна] → Android LocalNoteAnalyzer(referenceNow) → AnalyzedNote

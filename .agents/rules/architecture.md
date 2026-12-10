@@ -16,7 +16,7 @@
   - `NoteEntity` (таблиця `notes`): `id`, `rawText`, `status`, `title`, `category`, `priority`, `formatType`, `structuredContent`, `hasReminder`, `reminderDatetime`, `reasoning`, `createdAt`, `updatedAt: Long?`.
   - `NoteDao`: `insert`, `getAllNotes(): Flow<List<NoteEntity>>` (`ORDER BY createdAt DESC`), `getNoteById`, `delete`, `update`, `updateCategoryName(oldCategory, newCategory)`.
   - `AppDatabase`: Singleton (`getInstance`, `version = 4`, `fallbackToDestructiveMigration(dropAllTables = true)`).
-- **Android Network & Offline Fallback:** `callBackendApi` (`HttpURLConnection` у `Dispatchers.IO`, connect timeout: 5s, read timeout: 15s, передає `text`, `client_datetime`, `timezone`, `custom_categories`) + `LocalNoteAnalyzer.kt` (локальний евристичний аналізатор на пристрої при недоступності бекенду/мережі).
+- **Android Network & Offline Fallback:** `callBackendApi` (`HttpURLConnection` у `Dispatchers.IO`, connect timeout: 10s, read timeout: 30s, передає `text`, `client_datetime`, `timezone`, `custom_categories`) + `LocalNoteAnalyzer.kt` (локальний евристичний аналізатор на пристрої при недоступності бекенду/мережі).
 - **Backend (`backend/main.py`):** FastAPI + Pydantic DTOs (`NoteAnalyzeRequest`, `NoteAnalyzeResponse`), каскад `google.genai` + резервний `local_analyze`.
 - **Backend entrypoint (`backend/app.py`):** монтує Gradio UI на `/` через `gr.mount_gradio_app(...)`, зберігаючи маршрути FastAPI (`/health`, `/api/v1/notes/analyze`); запуск через `uvicorn` на порту `GRADIO_SERVER_PORT` (типово 7860).
 
